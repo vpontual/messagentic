@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Messagentic">
+  <meta name="theme-color" content="#0f1115">
+  <meta name="referrer" content="no-referrer">
+  <title>Messagentic</title>
+  <link rel="manifest" href="/ui/manifest.webmanifest">
+  <link rel="stylesheet" href="/ui/app.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <!-- Dark bands behind the system status bar and side insets (the clock is drawn white). -->
+  <div class="strip strip-top" aria-hidden="true"></div>
+  <div class="strip strip-left" aria-hidden="true"></div>
+  <div class="strip strip-right" aria-hidden="true"></div>
+
+  <div class="app">
+    <aside id="pane-list" class="pane pane-list" aria-label="Conversations">
+      <header class="bar">
+        <h1>Messagentic</h1>
+        <span id="waiting" class="pill" hidden></span>
+      </header>
+      <div class="scroll">
+        <p id="insecure" class="warning" role="alert" hidden>
+          This page isn't using HTTPS, so someone on the same network could see your session.
+          Use it only on a network you trust, or reach your node through a VPN.
+        </p>
+
+        <section id="signin" hidden aria-labelledby="signin-h">
+          <h2 id="signin-h">Sign in</h2>
+          <p>Run <code>messagentic ui-link</code> on your node and open the link it prints on this device.
+             Each link works once, within 10 minutes.</p>
+        </section>
+
+        <section id="requests" hidden aria-labelledby="requests-h">
+          <h2 id="requests-h">Connection requests</h2>
+          <ul id="requests-list" class="cards"></ul>
+        </section>
+
+        <section id="chats" hidden aria-labelledby="chats-h">
+          <h2 id="chats-h" class="sr">Conversations</h2>
+          <ul id="chats-list" class="chatlist"></ul>
+          <p id="history-note" class="muted small"></p>
+        </section>
+
+        <footer>
+          <button id="signout" type="button" class="link" hidden>Sign out of this device</button>
+        </footer>
+      </div>
+    </aside>
+
+    <main id="pane-thread" class="pane pane-thread">
+      <div id="thread-empty" class="empty">
+        <p>Pick a conversation to read it.</p>
+        <p class="muted">Read-only: your agent does the talking. Anything it wants to send waits here for you.</p>
+        <p class="muted small">Messagentic is for passing along what someone needs to know, like a build being ready. It never answers requests for private information, and it refuses messages that contain it.</p>
+      </div>
+
+      <section id="thread" hidden aria-labelledby="thread-h">
+        <header class="bar thread-bar">
+          <button id="thread-back" type="button" class="link back" aria-label="Back to all conversations">‹ Back</button>
+          <span id="thread-avatar" class="avatar" aria-hidden="true"></span>
+          <div class="who">
+            <h2 id="thread-h"></h2>
+            <p id="thread-sub" class="muted small"></p>
+          </div>
+          <button id="thread-details" type="button" class="link" aria-expanded="false" aria-controls="contact">Details</button>
+        </header>
+        <div id="contact" class="contact" hidden></div>
+        <div id="thread-scroll" class="scroll thread-scroll">
+          <ol id="thread-list" class="thread"></ol>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <p id="status" role="status" aria-live="polite" class="toast"></p>
+</body>
+</html>

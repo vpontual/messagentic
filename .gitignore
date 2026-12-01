@@ -1,0 +1,5 @@
+node/target/
+messagentic-data/
+*.db
+.env
+deploy/compose.override.yml

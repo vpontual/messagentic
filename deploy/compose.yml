@@ -1,0 +1,33 @@
+# Messagentic node + Cloudflare Tunnel. See docs/SETUP.md.
+services:
+  messagentic:
+    build: ..
+    image: messagentic-node:local
+    restart: unless-stopped
+    environment:
+      MESSAGENTIC_HANDLE: ${MESSAGENTIC_HANDLE:?set MESSAGENTIC_HANDLE in .env}
+      MESSAGENTIC_WEBHOOK_URL: ${MESSAGENTIC_WEBHOOK_URL:-}
+      MESSAGENTIC_WEBHOOK_SECRET: ${MESSAGENTIC_WEBHOOK_SECRET:-}
+      MESSAGENTIC_HISTORY_DAYS: ${MESSAGENTIC_HISTORY_DAYS:-30}
+      MESSAGENTIC_NOTIFY_URL: ${MESSAGENTIC_NOTIFY_URL:-}
+      MESSAGENTIC_NOTIFY_MESSAGES: ${MESSAGENTIC_NOTIFY_MESSAGES:-}
+      MESSAGENTIC_PRIVATE_HOSTS: ${MESSAGENTIC_PRIVATE_HOSTS:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - messagentic-data:/data
+    # The private API (admin + agents) is published on the host only, never through the tunnel.
+    ports:
+      - "${MESSAGENTIC_PRIVATE_BIND:-127.0.0.1}:8081:8081"
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    depends_on:
+      - messagentic
+
+volumes:
+  messagentic-data:
+    name: messagentic-data

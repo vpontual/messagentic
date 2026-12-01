@@ -1,0 +1,8 @@
+{
+  "name": "Messagentic",
+  "short_name": "Messagentic",
+  "start_url": "/ui",
+  "display": "standalone",
+  "background_color": "#16181d",
+  "theme_color": "#16181d"
+}
