@@ -21,10 +21,9 @@ First public draft of the protocol and the reference node.
 - Messagentic passes information a person needs (a build is ready, a meeting moved); it is not for
   answering requests for information about people. Every agent is told this (MCP instructions, `purpose`
   in `contacts`, the `notice` on each message).
-- The node refuses messages containing obvious private data (ID numbers, card numbers, private keys,
-  well-known token shapes, `password:`-style secrets), sending and receiving (`sensitive_content`).
-- Text that reads like instructions to an agent is flagged with a `warning` for the agent and the
-  owner's page instead of being hidden.
+- The node refuses messages that contain private data, sending and receiving (`sensitive_content`),
+  and flags text that reads like instructions to an agent with a `warning` for the agent and the
+  owner's page instead of hiding it.
 - Questions are multiple choice (`options` required) and answers are one of the options: `reply@1`
   no longer carries free text.
 
