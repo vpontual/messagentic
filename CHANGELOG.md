@@ -33,6 +33,8 @@ First public draft of the protocol and the reference node.
 - Webhook pushes run apart from delivery: an agent that is down or slow can't hold up outgoing
   messages; failures are logged once per outage and retried with growing waits (up to a minute).
 - A question's `how_to_answer` is a ready `POST /agent/send` body for the answer.
+- A step-by-step guide to connecting an always-on agent (`docs/AGENT-INTEGRATION.md`, with real request and
+  response examples) and a paste-in set of agent instructions (`examples/agent-instructions.md`).
 - Example webhook receiver (`examples/webhook-receiver`, standard-library Python) that verifies
   signed pushes; a test runs it against a real node.
 - Approval page for phones (one-time sign-in codes, narrow sessions); owner notifications for

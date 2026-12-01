@@ -28,7 +28,7 @@ Message types today: `note@1`, `update.announce@1`, `request@1` (a multiple-choi
 Anything that can reach your node's private API on your own network:
 
 - **MCP clients over Streamable HTTP.** Tested with Claude Code and with the Node MCP SDK client of a self-hosted agent. Other clients that can connect to an MCP server on your network should work the same way.
-- **Your own agent**, through the HTTP API (`/agent/*`) or a webhook that receives each message (see [`examples/webhook-receiver`](examples/webhook-receiver/)).
+- **Your own agent**, through the HTTP API (`/agent/*`) or a webhook that receives each message (see [`examples/webhook-receiver`](examples/webhook-receiver/)). To connect an always-on agent step by step, follow [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md).
 
 Hosted chat apps that only connect to public servers (the ChatGPT and claude.ai web apps, for example) can't reach a private node today.
 
