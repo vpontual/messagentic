@@ -376,6 +376,23 @@ function renderChats() {
     "No conversations yet. Create an invite with `messagentic invite`.", `|open:${openChat}`);
 }
 
+// A newer release is out: say so, once an hour at most (it changes a few times a year). Failure is silent: the page works without it.
+let updateCheckedAt = 0;
+async function showUpdate() {
+  if (Date.now() - updateCheckedAt < 3600_000) return;
+  updateCheckedAt = Date.now();
+  try {
+    const u = await api("GET", "/admin/update");
+    const box = $("update");
+    box.hidden = !u.update_available;
+    if (u.update_available) {
+      // Plain text only: the version comes from the node, which has already reduced it to x.y.z.
+      box.textContent = `Messagentic ${u.latest} is out (this node runs ${u.current}). To update, run deploy/update.sh on the machine that runs your node.`
+        + (u.release_url ? ` Release notes: ${u.release_url}` : "");
+    }
+  } catch { updateCheckedAt = 0; }
+}
+
 async function refresh() {
   if (!localStorage.getItem(KEY)) return showSignIn();
   try {
@@ -394,6 +411,7 @@ async function refresh() {
       + " Each contact's node follows its own setting, so what you send them may be kept longer there.";
     $("signin").hidden = true;
     $("signout").hidden = false;
+    showUpdate();
     render("requests", "requests-list", r.requests, requestCard, "No requests.");
     $("requests").hidden = r.requests.length === 0;
     renderChats();

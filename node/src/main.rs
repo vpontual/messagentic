@@ -44,14 +44,14 @@ struct InitArgs {
     #[arg(long, env = "MESSAGENTIC_WEBHOOK_SECRET")]
     webhook_secret: Option<String>,
     /// Days to keep messages in your conversation view (0 = keep none once handled).
-    #[arg(long, env = "MESSAGENTIC_HISTORY_DAYS", default_value_t = node::DEFAULT_HISTORY_DAYS)]
+    #[arg(long, env = "MESSAGENTIC_HISTORY_DAYS", default_value_t = node::DEFAULT_HISTORY_DAYS, value_parser = days_or_blank)]
     history_days: u32,
     /// Optional URL notified (short text, no names or content) when something needs your
     /// approval or a message arrives for your agent.
     #[arg(long, env = "MESSAGENTIC_NOTIFY_URL")]
     notify_url: Option<String>,
     /// Also notify when a message arrives (true/false). Turn off if your agent is always running.
-    #[arg(long, env = "MESSAGENTIC_NOTIFY_MESSAGES", default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, env = "MESSAGENTIC_NOTIFY_MESSAGES", default_value_t = true, action = clap::ArgAction::Set, value_parser = bool_or_blank)]
     notify_messages: bool,
     /// Comma-separated extra host names agents use for the private API (e.g. a LAN address).
     #[arg(long, env = "MESSAGENTIC_PRIVATE_HOSTS", value_delimiter = ',')]
@@ -61,6 +61,30 @@ struct InitArgs {
     insecure_dev: bool,
 }
 
+/// `true`/`false`, and a blank value (a compose file passes `VAR=` for a setting left empty) means the default, true.
+fn bool_or_blank(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!("expected true or false, got {s:?}")),
+    }
+}
+
+/// A setting left blank (a compose file passes `VAR=` for every variable it lists) is not set.
+fn nonblank(v: &Option<String>) -> Option<String> {
+    v.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Whole days, and a blank value means the default.
+fn days_or_blank(s: &str) -> Result<u32, String> {
+    if s.trim().is_empty() {
+        return Ok(node::DEFAULT_HISTORY_DAYS);
+    }
+    s.trim()
+        .parse()
+        .map_err(|_| format!("expected a whole number of days, got {s:?}"))
+}
+
 impl InitArgs {
     fn config(&self) -> anyhow::Result<Config> {
         let (_, host) = self
@@ -68,18 +92,23 @@ impl InitArgs {
             .rsplit_once('@')
             .context("handle must look like name@host")?;
         let scheme = if self.insecure_dev { "http" } else { "https" };
-        let url = self.url.clone().unwrap_or_else(|| format!("{scheme}://{host}"));
+        let url = nonblank(&self.url).unwrap_or_else(|| format!("{scheme}://{host}"));
         Ok(Config {
             handle: self.handle.clone(),
             url: url.trim_end_matches('/').to_string(),
             public_listen: self.public_listen.clone(),
             private_listen: self.private_listen.clone(),
             insecure_dev: self.insecure_dev,
-            webhook_url: self.webhook_url.clone(),
-            private_hosts: self.private_hosts.clone(),
-            notify_url: self.notify_url.clone(),
+            webhook_url: nonblank(&self.webhook_url),
+            private_hosts: self
+                .private_hosts
+                .iter()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+                .collect(),
+            notify_url: nonblank(&self.notify_url),
             notify_messages: self.notify_messages,
-            webhook_secret: self.webhook_secret.clone(),
+            webhook_secret: nonblank(&self.webhook_secret),
             history_days: self.history_days,
         })
     }
@@ -117,12 +146,19 @@ enum Cmd {
     },
     /// List outgoing messages waiting for your approval.
     Approvals,
+    /// Exit 0 if the node's delivery loop is running, 1 if not (used by the container healthcheck).
+    Healthcheck,
     /// Approve an outgoing message (review it first with `approvals`).
     Approve { id: String },
     /// Reject an outgoing message.
     Reject { id: String },
-    /// Create a token for an agent (scope: send requests + received messages).
-    Token { name: String },
+    /// Create a token. Default scope `agent`: send requests + received messages. Scope `sends`: for a
+    /// service that shows you your queued sends and relays your approve or reject (it can do nothing else).
+    Token {
+        name: String,
+        #[arg(long, default_value = "agent", value_parser = ["agent", "sends"])]
+        scope: String,
+    },
     /// Show your recovery key once and delete it from this node. Store it offline (a
     /// password manager or paper): it's the only way to recover if this node is compromised.
     RecoveryKey,
@@ -345,13 +381,43 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(handle = %n.cfg.handle, identity = %n.identity_did, public = %n.cfg.public_listen, private = %n.cfg.private_listen, "serving");
             node::serve(n, public, private).await?;
         }
+        Cmd::Healthcheck => {
+            let cfg = load_config(d)?;
+            let host = cfg.private_listen.replace("0.0.0.0", "127.0.0.1");
+            let resp = reqwest::Client::new()
+                .get(format!("http://{host}/healthz"))
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+                .context("node not reachable")?;
+            let ok = resp.status().is_success();
+            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            print(&v);
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         Cmd::Status => {
             let cfg = load_config(d)?;
             let conns = api(d, "GET", "/admin/connections", None).await?;
             let reqs = api(d, "GET", "/admin/requests", None).await?;
             let appr = api(d, "GET", "/admin/approvals", None).await?;
+            let health = reqwest::Client::new()
+                .get(format!(
+                    "http://{}/healthz",
+                    cfg.private_listen.replace("0.0.0.0", "127.0.0.1")
+                ))
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+                .ok();
+            let health = match health {
+                Some(r) => r.json::<Value>().await.unwrap_or(Value::Null),
+                None => Value::Null,
+            };
+            let update = api(d, "GET", "/admin/update", None).await.unwrap_or(Value::Null);
             print(&json!({
-                "handle": cfg.handle, "url": cfg.url,
+                "handle": cfg.handle, "url": cfg.url, "health": health, "version": update,
                 "connections": conns["connections"].as_array().map_or(0, |a| a.len()),
                 "pending_requests": reqs["requests"].as_array().map_or(0, |a| a.len()),
                 "pending_approvals": appr["approvals"].as_array().map_or(0, |a| a.len()),
@@ -400,16 +466,17 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Approvals => print(&api(d, "GET", "/admin/approvals", None).await?),
         Cmd::Approve { id } => print(&api(d, "POST", &format!("/admin/approvals/{id}/approve"), None).await?),
         Cmd::Reject { id } => print(&api(d, "POST", &format!("/admin/approvals/{id}/reject"), None).await?),
-        Cmd::Token { name } => {
+        Cmd::Token { name, scope } => {
             let v = api(
                 d,
                 "POST",
                 "/admin/tokens",
-                Some(json!({ "name": name, "scope": "agent" })),
+                Some(json!({ "name": name, "scope": scope })),
             )
             .await?;
             println!(
-                "Agent token for {name} (shown once):\n{}",
+                "{} token for {name} (shown once):\n{}",
+                if scope == "sends" { "Sends-approval" } else { "Agent" },
                 v["token"].as_str().unwrap_or_default()
             );
         }

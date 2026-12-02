@@ -24,5 +24,6 @@ ENV MESSAGENTIC_DATA=/data \
     MESSAGENTIC_PRIVATE_LISTEN=0.0.0.0:8081
 VOLUME /data
 EXPOSE 8080 8081
+HEALTHCHECK --interval=30s --timeout=8s --start-period=40s --retries=3 CMD ["messagentic", "healthcheck"]
 ENTRYPOINT ["messagentic"]
 CMD ["serve"]

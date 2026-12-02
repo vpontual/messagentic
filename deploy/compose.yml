@@ -1,17 +1,31 @@
 # Messagentic node + Cloudflare Tunnel. See docs/SETUP.md.
 services:
   messagentic:
+    # Built from this checkout by default. To run the published image instead, set MESSAGENTIC_IMAGE in .env
+    # (for example ghcr.io/<owner>/messagentic:latest); deploy/update.sh then pulls it instead of rebuilding.
     build: ..
-    image: messagentic-node:local
+    image: ${MESSAGENTIC_IMAGE:-messagentic-node:local}
     restart: unless-stopped
+    # A signal-forwarding init and time to finish what is in flight: a stop or an upgrade used to
+    # wait out Docker's 10 s and then kill the node mid-write.
+    init: true
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "messagentic", "healthcheck"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 40s
     environment:
       MESSAGENTIC_HANDLE: ${MESSAGENTIC_HANDLE:?set MESSAGENTIC_HANDLE in .env}
       MESSAGENTIC_WEBHOOK_URL: ${MESSAGENTIC_WEBHOOK_URL:-}
       MESSAGENTIC_WEBHOOK_SECRET: ${MESSAGENTIC_WEBHOOK_SECRET:-}
       MESSAGENTIC_HISTORY_DAYS: ${MESSAGENTIC_HISTORY_DAYS:-30}
       MESSAGENTIC_NOTIFY_URL: ${MESSAGENTIC_NOTIFY_URL:-}
-      MESSAGENTIC_NOTIFY_MESSAGES: ${MESSAGENTIC_NOTIFY_MESSAGES:-}
+      MESSAGENTIC_NOTIFY_MESSAGES: ${MESSAGENTIC_NOTIFY_MESSAGES:-true}
       MESSAGENTIC_PRIVATE_HOSTS: ${MESSAGENTIC_PRIVATE_HOSTS:-}
+      MESSAGENTIC_UPDATE_CHECK: ${MESSAGENTIC_UPDATE_CHECK:-}
+      MESSAGENTIC_UPDATE_URL: ${MESSAGENTIC_UPDATE_URL:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - messagentic-data:/data

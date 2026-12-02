@@ -16,6 +16,7 @@ mod questions;
 mod rotation;
 mod tokens;
 mod ui;
+pub mod update;
 mod worker;
 
 pub use agent::agent_view;
@@ -26,16 +27,20 @@ pub use worker::{prune_now, tick, webhook_signature};
 use crate::identity::{self, SignedCert};
 use crate::mls::Mls;
 use crate::store;
-pub(crate) use crate::store::audit;
+pub(crate) use crate::store::{audit, audit_refusal};
 use crate::util::{Error, LockExt, b64e, now, random_bytes, split_handle};
+use axum::Json;
 use axum::Router;
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use ed25519_dalek::SigningKey;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path as FsPath;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 pub const MAX_BODY: usize = 64 * 1024;
@@ -159,6 +164,12 @@ pub struct Node {
     pub webhook: reqwest::Client,
     /// When this node last ran its cleanup (unix seconds).
     pub last_prune: std::sync::atomic::AtomicI64,
+    /// Unix time of the delivery loop's last pass (0 before the first), for `/healthz`.
+    pub worker_beat: std::sync::atomic::AtomicI64,
+    /// How many times a background loop panicked and was started again.
+    pub loop_restarts: std::sync::atomic::AtomicI64,
+    /// The latest release the update check has seen (see `update`).
+    pub update: Mutex<update::UpdateState>,
 }
 
 pub type Shared = Arc<Node>;
@@ -323,6 +334,9 @@ pub fn load(data: &FsPath) -> anyhow::Result<Shared> {
         out,
         webhook,
         last_prune: std::sync::atomic::AtomicI64::new(0),
+        worker_beat: std::sync::atomic::AtomicI64::new(0),
+        loop_restarts: std::sync::atomic::AtomicI64::new(0),
+        update: Mutex::new(update::UpdateState::default()),
     }))
 }
 
@@ -385,6 +399,8 @@ pub fn private_router(node: Shared) -> Router {
         .route("/admin/approvals/{id}/reject", post(admin::approval_reject))
         .route("/admin/policy", post(admin::set_policy))
         .route("/admin/outbound", post(admin::set_outbound))
+        .route("/healthz", get(healthz))
+        .route("/admin/update", get(update::get))
         .route("/admin/history", get(admin::history))
         .route("/admin/disconnect", post(admin::disconnect))
         .route("/admin/ui-code", post(tokens::ui_code))
@@ -425,6 +441,13 @@ pub(crate) fn refuse_proxied(h: &HeaderMap) -> Result<(), Error> {
 
 /// Returns the token's (name, scope). Admin tokens can do everything.
 pub(crate) fn auth(n: &Node, h: &HeaderMap, need: &str) -> Result<String, Error> {
+    auth_any(n, h, &[need])
+}
+
+/// Like `auth`, for an endpoint that more than one scope may use. The `sends` scope (a service that
+/// shows the owner their queued sends and relays the owner's approve or reject) is accepted only on
+/// the three send-approval endpoints; it cannot reach connection requests, tokens or settings.
+pub(crate) fn auth_any(n: &Node, h: &HeaderMap, need: &[&str]) -> Result<String, Error> {
     refuse_proxied(h)?;
     let tok = h
         .get("authorization")
@@ -440,7 +463,7 @@ pub(crate) fn auth(n: &Node, h: &HeaderMap, need: &str) -> Result<String, Error>
         )
         .optional()?;
     match row {
-        Some((name, scope)) if scope == "admin" || scope == need => Ok(name),
+        Some((name, scope)) if scope == "admin" || need.contains(&scope.as_str()) => Ok(name),
         Some(_) => Err(Error::forbidden("insufficient_scope")),
         None => Err(Error::new(StatusCode::UNAUTHORIZED, "unauthorized")),
     }
@@ -520,23 +543,127 @@ impl Drop for TaskGuard {
     }
 }
 
+/// Run a background loop and start it again if it panics, so one bug in one loop can't leave
+/// a node that answers requests but never delivers. A loop that returns normally (webhook and
+/// notifications return at once when not configured) is left alone.
+fn supervise<F, Fut>(n: Shared, name: &'static str, make: F) -> TaskGuard
+where
+    F: Fn(Shared) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    TaskGuard(tokio::spawn(async move {
+        loop {
+            // The loop runs in its own task so a panic is caught here; the guard aborts that task when this supervisor is
+            // aborted (dropping a JoinHandle would only detach it, and it would run on after the node was stopped).
+            let mut inner = TaskGuard(tokio::spawn(make(n.clone())));
+            match (&mut inner.0).await {
+                Ok(()) => return,
+                Err(e) => {
+                    n.loop_restarts.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!("background loop `{name}` stopped ({e}); starting it again");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }))
+}
+
+/// Resolves when the process is asked to stop (SIGTERM from `docker stop`, or Ctrl-C).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Liveness for a container healthcheck and for the owner: is the delivery loop ticking, and
+/// how old is the oldest queued message and the oldest unpushed webhook message.
+pub(crate) async fn healthz(State(n): State<Shared>) -> (StatusCode, Json<serde_json::Value>) {
+    let t = now();
+    let beat = n.worker_beat.load(Ordering::Relaxed);
+    let (queued, oldest_queued, unpushed, oldest_unpushed, parked) = {
+        let db = n.db.locked();
+        let q = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+        (
+            q("SELECT COUNT(*) FROM outbox WHERE state = 'queued' AND kind = 'app'"),
+            q("SELECT COALESCE(MIN(next_try), 0) FROM outbox WHERE state = 'queued' AND kind = 'app' AND tries > 0"),
+            q("SELECT COUNT(*) FROM received WHERE webhook_done = 0 AND acked = 0"),
+            q("SELECT COALESCE(MIN(received), 0) FROM received WHERE webhook_done = 0 AND acked = 0"),
+            q("SELECT COUNT(*) FROM received WHERE webhook_done = 2"),
+        )
+    };
+    // The delivery loop wakes every 500 ms; a minute without a pass means it is stuck or gone.
+    let worker_ok = beat != 0 && t - beat < 60;
+    let webhook_on = n.cfg.webhook_url.is_some();
+    let body = json!({
+        "ok": worker_ok,
+        "worker_last_pass_secs_ago": if beat == 0 { Value::Null } else { json!(t - beat) },
+        "version": update::VERSION,
+        "loop_restarts": n.loop_restarts.load(Ordering::Relaxed),
+        "outbox_queued": queued,
+        "outbox_retrying_since": if oldest_queued == 0 { Value::Null } else { json!(oldest_queued) },
+        "webhook_configured": webhook_on,
+        "webhook_unpushed": if webhook_on { unpushed } else { 0 },
+        "webhook_oldest_unpushed_age_secs": if webhook_on && oldest_unpushed > 0 { json!(t - oldest_unpushed) } else { Value::Null },
+        "webhook_parked": parked,
+    });
+    (
+        if worker_ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(body),
+    )
+}
+
 pub async fn serve(n: Shared, public: tokio::net::TcpListener, private: tokio::net::TcpListener) -> anyhow::Result<()> {
-    let _worker = TaskGuard(tokio::spawn(worker::run(n.clone())));
-    let _notify = TaskGuard(tokio::spawn(worker::notify_loop(n.clone())));
-    let _webhook = TaskGuard(tokio::spawn(worker::webhook_loop(n.clone())));
-    let _rotation = TaskGuard(tokio::spawn(rotation::run(n.clone())));
-    let _keys = TaskGuard(tokio::spawn(keys::run(n.clone())));
+    let _worker = supervise(n.clone(), "deliver", worker::run);
+    let _notify = supervise(n.clone(), "notify", worker::notify_loop);
+    let _webhook = supervise(n.clone(), "webhook", worker::webhook_loop);
+    let _rotation = supervise(n.clone(), "rotation", rotation::run);
+    let _keys = supervise(n.clone(), "keys", keys::run);
+    let _update = supervise(n.clone(), "update", update::run);
     // Bound every request's time: slow clients can't hold connections open indefinitely.
     let timeout = tower_http::timeout::TimeoutLayer::with_status_code(
         axum::http::StatusCode::REQUEST_TIMEOUT,
         std::time::Duration::from_secs(30),
     );
-    let p1 = axum::serve(public, federation::public_router(n.clone()).layer(timeout));
-    let p2 = axum::serve(private, private_router(n.clone()).layer(timeout));
-    tokio::select! {
-        r = p1 => r?,
-        r = p2 => r?,
-    }
+    // One shutdown signal stops both listeners: they finish the requests in flight, then the
+    // process exits cleanly (a stop used to wait out Docker's grace period and be killed).
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("stop requested: finishing requests in flight");
+        let _ = stop_tx.send(true);
+        // A stuck connection must not hold the stop for ever: leave after 8 s regardless.
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        tracing::warn!("some connections did not finish; exiting");
+        std::process::exit(0);
+    });
+    let wait = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|v| *v).await;
+    };
+    let p1 = axum::serve(public, federation::public_router(n.clone()).layer(timeout))
+        .with_graceful_shutdown(wait(stop_rx.clone()));
+    let p2 = axum::serve(private, private_router(n.clone()).layer(timeout)).with_graceful_shutdown(wait(stop_rx));
+    tokio::try_join!(p1, p2)?;
+    tracing::info!("stopped");
     Ok(())
 }
 

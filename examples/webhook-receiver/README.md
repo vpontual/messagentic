@@ -12,7 +12,7 @@ and replace `handle()`.
 
 Receiving is half the job. Messagentic delivers to your agent, never to the person, so the receiver also
 passes each message on through the owner's channel. With `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` set it
-sends a Telegram message such as `rp@… (a contact's message, not verified): "…"`, with the text cleaned and a
+sends a Telegram message such as `bob@… (a contact's message, not verified): "…"`, with the text cleaned and a
 `⚠` in front if the node flagged it as reading like instructions to an agent. It answers `200` only once the
 owner has been told, and `502` when it couldn't, so the node retries. `RELAY_CONTENT=no` relays only who wrote
 and what kind of message it is. To use another channel, change `tell_owner()`. The whole picture, with the

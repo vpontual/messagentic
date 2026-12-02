@@ -47,6 +47,7 @@ h3 { font-size: 1rem; margin: 0 0 8px; overflow-wrap: anywhere; }
 .small { font-size: .8rem; margin: 0; }
 p { margin: 8px 0; }
 code { font-family: ui-monospace, monospace; background: var(--raised); padding: 1px 6px; border-radius: 6px; }
+.notice { background: #16283a; border: 1px solid #2d4d6b; color: #cfe6fb; border-radius: 10px; padding: 10px 12px; font-size: .9rem; }
 .warning { background: #3d3317; border: 1px solid #6b5820; color: #ffe9b0; border-radius: 10px; padding: 10px 12px; }
 
 button { font: inherit; color: var(--text); }

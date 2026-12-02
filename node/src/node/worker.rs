@@ -15,12 +15,16 @@ pub async fn run(n: Shared) {
         if let Err(e) = tick(&n).await {
             tracing::warn!("worker: {e}");
         }
+        n.worker_beat.store(now(), Ordering::Relaxed);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
 /// How long delivered messages, processed-delivery records, attempts and audit rows are kept.
 const RETENTION: i64 = 7 * 24 * 3600;
+/// How long a message nobody has read (or acknowledged) waits on the node. Long, because an
+/// agent that was off for a holiday should still find its mail; a log line says when one goes.
+const UNREAD_RETENTION: i64 = 30 * 24 * 3600;
 const AUDIT_RETENTION: i64 = 90 * 24 * 3600;
 const PRUNE_EVERY: i64 = 60;
 /// Retry delay after a `409` (the contact is catching up with a key update).
@@ -45,10 +49,16 @@ fn prune(db: &rusqlite::Connection, history_days: u32) -> Result<(), Error> {
     )?;
     // History: messages an agent has read, and sends whose outcome is final, go after the
     // owner's history period. Unread messages wait for the agent at least a week.
-    db.execute(
+    let lost = db.execute(
         "DELETE FROM received WHERE (acked = 1 AND received <= ?1) OR received < ?2",
-        [t - history, t - history.max(RETENTION)],
+        [t - history, t - history.max(UNREAD_RETENTION)],
     )?;
+    if lost > 0 {
+        tracing::info!(
+            "removed {lost} old message(s) (read ones past the history period, or unread ones older than {} days)",
+            UNREAD_RETENTION / 86400
+        );
+    }
     db.execute(
         "DELETE FROM approvals WHERE created <= ?1 AND (state IN ('rejected', 'expired') OR delivery != '')",
         [t - history],
@@ -142,6 +152,8 @@ pub async fn tick(n: &Shared) -> Result<(), Error> {
         due
     };
     for q in due {
+        // A pass can take minutes (a slow contact, 15 s per message): the loop is alive as long as it keeps getting through them.
+        n.worker_beat.store(now(), Ordering::Relaxed);
         // Application messages are encrypted now, at the group's current epoch (a retry
         // re-encrypts; the receiver drops duplicates by envelope id).
         let msg = if q.kind == "app" {
@@ -262,22 +274,42 @@ pub async fn webhook_loop(n: Shared) {
 const WEBHOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 const WEBHOOK_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Push each received message the agent hasn't been given yet, oldest first. Stops at the
-/// first failure: the rest would most likely fail the same way.
+/// A message the agent answers with a client error (4xx, other than "timeout" and "too many requests") this many times
+/// is parked: the agent has said the message itself is unacceptable (about six hours with the backoff below). A server
+/// error or an overload says the agent is struggling, not that the message is bad, so those are retried with the same
+/// backoff for as long as it takes and never parked. A parked message stays on the node, in `/healthz` and in the log.
+const WEBHOOK_MAX_TRIES: i64 = 12;
+
+/// Delay before the next try of a message the agent refused: 30 s, 60 s, 2 min ... capped at an hour.
+fn webhook_backoff(tries: i64) -> i64 {
+    (30i64 << (tries - 1).clamp(0, 7)).min(3600)
+}
+
+/// Whether an answer means "this message is the problem" (so it counts toward parking).
+fn is_rejection(status: StatusCode) -> bool {
+    status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT && status != StatusCode::TOO_MANY_REQUESTS
+}
+
+/// Push each received message the agent hasn't been given or read yet, oldest first. If the
+/// agent can't be reached at all the pass stops (the rest would fail the same way). If it
+/// answers with an error for one message, that message waits its own turn and the ones
+/// behind it still go out.
 async fn push_webhooks(n: &Shared, hook: &str) -> Result<(), String> {
     let pending: Vec<ReceivedRow> = {
         let db = n.db.locked();
         let mut st = db
             .prepare(&format!(
-                "SELECT {RECEIVED_COLUMNS} FROM received WHERE webhook_done = 0 ORDER BY id LIMIT 20"
+                "SELECT {RECEIVED_COLUMNS} FROM received
+                  WHERE webhook_done = 0 AND acked = 0 AND webhook_next <= ?1 ORDER BY id LIMIT 20"
             ))
             .map_err(|e| e.to_string())?;
-        st.query_map([], ReceivedRow::from_row)
+        st.query_map([now()], ReceivedRow::from_row)
             .and_then(|rows| rows.collect::<Result<_, _>>())
             .map_err(|e| e.to_string())?
     };
     for row in pending {
         let id = row.id;
+        let handle = row.handle.clone();
         let payload = agent_view(row).to_string();
         let mut req = n.webhook.post(hook).header("content-type", "application/json");
         // With a shared secret configured, the agent can check the push came from its node.
@@ -294,7 +326,38 @@ async fn push_webhooks(n: &Shared, hook: &str) -> Result<(), String> {
                     .execute("UPDATE received SET webhook_done = 1 WHERE id = ?1", [id])
                     .map_err(|e| e.to_string())?;
             }
-            Ok(r) => return Err(format!("it answered {}", r.status())),
+            Ok(r) => {
+                let status = r.status();
+                let db = n.db.locked();
+                let tries: i64 = db
+                    .query_row(
+                        "UPDATE received SET webhook_tries = webhook_tries + 1 WHERE id = ?1 RETURNING webhook_tries",
+                        [id],
+                        |x| x.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if tries >= WEBHOOK_MAX_TRIES && is_rejection(status) {
+                    db.execute("UPDATE received SET webhook_done = 2 WHERE id = ?1", [id])
+                        .map_err(|e| e.to_string())?;
+                    audit(
+                        &db,
+                        "webhook_parked",
+                        &format!("message {id} from {handle}: the agent answered {status} {tries} times"),
+                    );
+                    tracing::warn!(
+                        "webhook: message {id} from {handle} parked after {tries} refusals ({status}); it is still on the node"
+                    );
+                } else {
+                    db.execute(
+                        "UPDATE received SET webhook_next = ?2 WHERE id = ?1",
+                        params![id, now() + webhook_backoff(tries)],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tracing::warn!(
+                        "webhook: the agent answered {status} for message {id} (try {tries}); trying again later, the others continue"
+                    );
+                }
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -503,5 +566,30 @@ mod notice_tests {
             notice_text(2, 3).unwrap(),
             "3 new messages for your agent; 2 items are waiting for your approval in Messagentic."
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_retry_is_after_30_seconds_and_the_wait_stops_growing_at_an_hour() {
+        assert_eq!(webhook_backoff(1), 30);
+        assert_eq!(webhook_backoff(2), 60);
+        assert_eq!(webhook_backoff(3), 120);
+        assert_eq!(webhook_backoff(8), 3600);
+        assert_eq!(webhook_backoff(500), 3600);
+    }
+
+    #[test]
+    fn only_a_message_the_agent_calls_unacceptable_counts_toward_parking() {
+        for ok in [400, 401, 403, 404, 413, 422] {
+            assert!(is_rejection(StatusCode::from_u16(ok).unwrap()), "{ok}");
+        }
+        // An agent that is down for maintenance, overloaded, or unable to reach its owner's channel is not rejecting the message.
+        for not in [408, 429, 500, 502, 503, 504] {
+            assert!(!is_rejection(StatusCode::from_u16(not).unwrap()), "{not}");
+        }
     }
 }

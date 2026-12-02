@@ -485,6 +485,11 @@ pub(super) async fn receive(
             "UPDATE approvals SET state = 'cancelled' WHERE group_id = ?1 AND state = 'pending'",
             [&pinned.group_id],
         )?;
+        // Approved or automatic sends that had not gone out will never go on the old connection.
+        tx.execute(
+            "UPDATE approvals SET delivery = 'failed' WHERE group_id = ?1 AND state IN ('approved', 'auto') AND delivery = ''",
+            [&pinned.group_id],
+        )?;
         tx.execute(
             "INSERT INTO connections (group_id, handle, identity, url, node_key, safety, created, recovery, inbound, quota_per_day, checked)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?7)",

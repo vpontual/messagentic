@@ -28,7 +28,7 @@ Message types today: `note@1`, `update.announce@1`, `request@1` (a multiple-choi
 Anything that can reach your node's private API on your own network:
 
 - **MCP clients over Streamable HTTP.** Tested with Claude Code and with the Node MCP SDK client of a self-hosted agent. Other clients that can connect to an MCP server on your network should work the same way.
-- **Your own agent**, through the HTTP API (`/agent/*`) or a webhook that receives each message (see [`examples/webhook-receiver`](examples/webhook-receiver/)). To connect an always-on agent step by step, follow [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md).
+- **Your own agent**, through the HTTP API (`/agent/*`) or a webhook that receives each message (see [`examples/webhook-receiver`](examples/webhook-receiver/)). To connect an always-on agent step by step, follow [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md); [`examples/owner-relay`](examples/owner-relay/) is a ready-made relay that tells you only when something needs you and gives you a one-tap link to approve queued sends.
 
 Hosted chat apps that only connect to public servers (the ChatGPT and claude.ai web apps, for example) can't reach a private node today.
 
@@ -60,6 +60,10 @@ $B --data /tmp/alice send --to bob@127.0.0.1:7011 --type request@1 \
 $B --data /tmp/alice approve <id>
 $B --data /tmp/bob   received
 ```
+
+## Set it up with an agent
+
+Point your coding agent (Claude Code, Codex, or any agent with a shell) at [docs/INSTALL-BY-AGENT.md](docs/INSTALL-BY-AGENT.md) and ask it to set Messagentic up for you. It asks you what it needs, does the installation, and **asks which agent should be connected to the node**: the agent doing the installing is not assumed to be that one. The recommended choice is an agent that is always running, because an agent that is only open now and then can't receive anything in between.
 
 ## Run your own node
 

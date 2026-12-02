@@ -3,7 +3,7 @@
 use rusqlite::Connection;
 
 /// Bump when the schema changes, and add a step to `MIGRATIONS`.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// The first public schema. Databases from earlier pre-releases are refused: the protocol
 /// changed incompatibly with the rename to Messagentic, so their keys and groups can't be
@@ -16,7 +16,7 @@ const BASELINE: i64 = 11;
 type Step = fn(&Connection) -> rusqlite::Result<()>;
 
 /// Upgrade steps, in order.
-const MIGRATIONS: &[(i64, Step)] = &[(11, add_received_notified)];
+const MIGRATIONS: &[(i64, Step)] = &[(11, add_received_notified), (12, add_webhook_retry)];
 
 /// 11 -> 12: track which received messages the owner has been told about. Messages already
 /// stored count as told, so upgrading doesn't send a notice for old mail.
@@ -26,6 +26,18 @@ fn add_received_notified(c: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE received ADD COLUMN notified INTEGER NOT NULL DEFAULT 0;
              UPDATE received SET notified = 1;",
         )?;
+    }
+    Ok(())
+}
+
+/// 12 -> 13: a webhook push that the agent refuses is retried per message with a growing delay
+/// and then parked, so one bad payload can't hold back the messages behind it.
+fn add_webhook_retry(c: &Connection) -> rusqlite::Result<()> {
+    if !has_column(c, "received", "webhook_tries")? {
+        c.execute_batch("ALTER TABLE received ADD COLUMN webhook_tries INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    if !has_column(c, "received", "webhook_next")? {
+        c.execute_batch("ALTER TABLE received ADD COLUMN webhook_next INTEGER NOT NULL DEFAULT 0;")?;
     }
     Ok(())
 }
@@ -84,6 +96,7 @@ pub fn open(path: &std::path::Path) -> anyhow::Result<Connection> {
            id INTEGER PRIMARY KEY AUTOINCREMENT, group_id BLOB NOT NULL, handle TEXT NOT NULL, type TEXT NOT NULL,
            body TEXT NOT NULL, received INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0,
            webhook_done INTEGER NOT NULL DEFAULT 0,
+           webhook_tries INTEGER NOT NULL DEFAULT 0, webhook_next INTEGER NOT NULL DEFAULT 0,
            -- whether the owner has had a phone notice for it (MESSAGENTIC_NOTIFY_URL)
            notified INTEGER NOT NULL DEFAULT 0,
            -- the envelope id (an agent answers a question by it), and for an answer, our question
@@ -167,6 +180,24 @@ pub fn audit(c: &Connection, event: &str, detail: &str) {
     tracing::info!(event, detail, "audit");
 }
 
+/// Record that a message from a contact was refused, and why, so "they say they sent it" can be
+/// answered from the audit log. One row per contact and reason per hour: a contact who keeps
+/// sending refused messages can't fill the table.
+pub fn audit_refusal(c: &Connection, handle: &str, reason: &str) {
+    let detail = format!("{handle}: {reason}");
+    let t = crate::util::now();
+    let fresh = c
+        .execute(
+            "INSERT INTO audit (ts, event, detail) SELECT ?1, 'refused', ?2
+              WHERE NOT EXISTS (SELECT 1 FROM audit WHERE event = 'refused' AND detail = ?2 AND ts > ?3)",
+            rusqlite::params![t, detail, t - 3600],
+        )
+        .unwrap_or(0);
+    if fresh == 1 {
+        tracing::warn!(handle, reason, "refused a message from a contact");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,10 +273,52 @@ mod tests {
             c.pragma_update(None, "user_version", 11).unwrap();
         }
         let c = open(&path).unwrap();
-        assert_eq!(version(&c), 12);
+        assert_eq!(version(&c), SCHEMA_VERSION);
         let unannounced: i64 = c
             .query_row("SELECT COUNT(*) FROM received WHERE notified = 0", [], |r| r.get(0))
             .unwrap();
         assert_eq!(unannounced, 0);
+    }
+
+    #[test]
+    fn upgrading_from_12_adds_the_webhook_retry_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let c = open(&path).unwrap();
+            c.execute(
+                "INSERT INTO received (group_id, handle, type, body, received) VALUES (x'00', 'a@b.c', 'note@1', '{}', 1)",
+                [],
+            )
+            .unwrap();
+            c.execute_batch(
+                "ALTER TABLE received DROP COLUMN webhook_tries; ALTER TABLE received DROP COLUMN webhook_next",
+            )
+            .unwrap();
+            c.pragma_update(None, "user_version", 12).unwrap();
+        }
+        let c = open(&path).unwrap();
+        assert_eq!(version(&c), SCHEMA_VERSION);
+        let (tries, next): (i64, i64) = c
+            .query_row("SELECT webhook_tries, webhook_next FROM received", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((tries, next), (0, 0));
+    }
+
+    #[test]
+    fn a_refusal_is_audited_once_an_hour_per_contact_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("t.db")).unwrap();
+        for _ in 0..5 {
+            audit_refusal(&c, "bob@example.com", "quota_exceeded");
+        }
+        audit_refusal(&c, "bob@example.com", "decrypt_failed");
+        audit_refusal(&c, "carol@example.com", "quota_exceeded");
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM audit WHERE event = 'refused'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3);
     }
 }

@@ -7,6 +7,33 @@ change the wire format, and nodes must run the same version.
 
 First public draft of the protocol and the reference node.
 
+### Reliability (schema 13)
+- The node stops cleanly on SIGTERM (finishes requests in flight, then exits). The compose file now runs it with `init: true`, a 20 s grace period and a healthcheck; before, every stop or upgrade waited out Docker's timeout and killed it.
+- Background loops are supervised: a loop that panics is logged and started again.
+- `GET /healthz` (private port) and `messagentic healthcheck`/`status`: delivery loop liveness, queued sends, webhook backlog and parked messages.
+- Webhook: a message the agent refuses is retried on its own with backoff, so it no longer blocks the messages behind it; it is parked only after 12 client-error (4xx) answers, and server errors and overloads are retried for as long as it takes. Messages already acknowledged are not pushed when a webhook is added later. Unread messages are kept 30 days (was 7) and removal is logged.
+- A refused message from a contact (rate limit, quota, undecryptable, invalid) is written to the audit log, once per contact and reason per hour.
+
+### Setup by an agent
+- `docs/INSTALL-BY-AGENT.md`: a runbook a coding agent can follow to install and configure a node, with checkpoints, a rule that secrets stay out of the transcript, and an explicit step that asks which agent to connect (an always-on agent by webhook is recommended; a frontier agent over MCP works only while it is running) without assuming it is the agent doing the installing.
+- Fix: a fresh install with `MESSAGENTIC_NOTIFY_MESSAGES` unset or blank (as in `.env.example`) no longer fails to start.
+
+### Owner relay (example)
+- `examples/owner-relay/relay.py`: notifies the owner only when something needs them (acknowledgements stay on the node), sends each queued send with a signed one-tap link to a page that shows the exact message (no sign-in; opening the link sends nothing), and, if enabled, lets the owner's agent pass on a confirmation already given so the owner isn't asked twice. Tested against two real nodes.
+
+### Updates
+- `deploy/update.sh`: backs up the data, fetches the new version (git, or a published image via `MESSAGENTIC_IMAGE`), restarts, waits for health, and restores the old version and data if it fails. `--check` says whether something newer exists.
+- The node checks the project's latest release every few hours (no handle or account information is sent, though the release host sees your IP address; `MESSAGENTIC_UPDATE_CHECK=false` turns it off, `MESSAGENTIC_UPDATE_URL` points a fork at its own releases). The owner page and `messagentic status` say when a newer version is out. It never updates anything by itself.
+- A release workflow publishes a multi-architecture image to the GitHub container registry when a version tag is pushed.
+
+### Approval relays
+- New token scope `sends` (`messagentic token <name> --scope sends`): may list, approve and reject queued sends and nothing else, so another interface can relay the owner's decision without holding a full approval session.
+
+### Hardening
+- The envelope `id` must be exactly the shape nodes generate (22 characters of base64url); before, a contact could put any 64 bytes there and it reached the agent as `message_id`.
+- The owner page always lists pending approvals (it showed only the newest 500 rows of any state).
+- Sends that were approved but not yet delivered when a connection is ended or rotated are marked failed instead of staying "sending".
+
 ### Protocol (docs/SPEC.md)
 - Node certificates bound to an Ed25519 identity (`did:key`), discovery at `/.well-known/messagentic`.
 - One-time invites carrying an Ed25519 invite key; mutually authenticated connect; safety codes.

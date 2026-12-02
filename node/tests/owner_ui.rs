@@ -346,3 +346,234 @@ async fn history_says_whether_a_message_was_pushed_to_the_agents_webhook() {
         "no webhook, nothing pushed"
     );
 }
+
+/// A webhook that answers 500 for one payload and 200 for the rest.
+async fn picky_hook(poison: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let ok: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = ok.clone();
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |body: String| {
+            let sink = sink.clone();
+            async move {
+                if body.contains(poison) {
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                }
+                sink.lock().unwrap().push(body);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, ok)
+}
+
+#[tokio::test]
+async fn one_message_the_agent_refuses_does_not_hold_back_the_ones_behind_it() {
+    let (url, ok) = picky_hook("poison-payload").await;
+    let alice = spawn("alice").await;
+    let bob = common::spawn_with("bob", |c| c.webhook_url = Some(url.clone())).await;
+    connect(&alice, &bob).await;
+    note_to(&alice, &bob, "poison-payload").await;
+    note_to(&alice, &bob, "fine one").await;
+    note_to(&alice, &bob, "fine two").await;
+    for _ in 0..100 {
+        if ok.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let got = ok.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "the two good messages must be pushed: {got:?}");
+    // The refused one is not done, has a try counted and waits for its next turn.
+    let db = rusqlite::Connection::open(bob.data.join("messagentic.db")).unwrap();
+    let (done, tries, next): (i64, i64, i64) = db
+        .query_row(
+            "SELECT webhook_done, webhook_tries, webhook_next FROM received WHERE body LIKE '%poison-payload%'",
+            [],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(done, 0);
+    assert!(tries >= 1, "tries {tries}");
+    assert!(next > 0);
+    // /healthz shows the backlog without needing a token.
+    let h: serde_json::Value = reqwest::get(format!("{}/healthz", bob.private))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h["webhook_unpushed"], 1, "{h}");
+    assert_eq!(h["ok"], true, "{h}");
+}
+
+#[tokio::test]
+async fn a_message_already_read_through_the_api_is_not_pushed_when_a_webhook_is_added() {
+    let (url, ok) = picky_hook("never-matches").await;
+    let alice = spawn("alice").await;
+    let mut bob = spawn("bob").await;
+    connect(&alice, &bob).await;
+    note_to(&alice, &bob, "old and read").await;
+    let (_, r) = bob.admin("GET", "/agent/received", None).await;
+    let id = r["messages"][0]["id"].as_i64().unwrap();
+    let (s, _) = bob.admin("POST", &format!("/agent/received/{id}/ack"), None).await;
+    assert_eq!(s, 200);
+    // The owner adds a webhook later and restarts: history already read must not be re-sent.
+    bob.stop().await;
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bob.data.join("config.json")).unwrap()).unwrap();
+    cfg["webhook_url"] = json!(url);
+    std::fs::write(bob.data.join("config.json"), cfg.to_string()).unwrap();
+    bob.start().await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(ok.lock().unwrap().is_empty(), "{:?}", ok.lock().unwrap());
+}
+
+#[tokio::test]
+async fn a_sends_token_can_list_approve_and_reject_queued_sends_and_nothing_else() {
+    let alice = spawn("alice").await;
+    let bob = spawn("bob").await;
+    connect(&alice, &bob).await;
+    // A relay service (any UI that shows the owner their queued sends) gets a token with this scope.
+    let (s, t) = alice
+        .admin(
+            "POST",
+            "/admin/tokens",
+            Some(json!({ "name": "relay", "scope": "sends" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{t}");
+    assert_eq!(t["scope"], "sends");
+    let tok = t["token"].as_str().unwrap().to_string();
+    // An agent token (to queue a send that waits for approval).
+    let (_, a) = alice
+        .admin(
+            "POST",
+            "/admin/tokens",
+            Some(json!({ "name": "agent", "scope": "agent" })),
+        )
+        .await;
+    let agent = a["token"].as_str().unwrap().to_string();
+    let (s, sent) = alice
+        .call(
+            "POST",
+            "/agent/send",
+            &agent,
+            Some(json!({ "to": bob.handle, "type": "note@1", "body": { "text": "hello" } })),
+        )
+        .await;
+    assert_eq!(s, 202, "{sent}");
+    let id = sent["approval"].as_str().unwrap().to_string();
+    // It can see the queued send...
+    let (s, list) = alice.call("GET", "/admin/approvals", &tok, None).await;
+    assert_eq!(s, 200);
+    assert_eq!(list["approvals"][0]["id"], id.as_str());
+    // ...but not connections, requests, history, tokens or settings, and it can't send or read messages.
+    for path in [
+        "/admin/connections",
+        "/admin/requests",
+        "/admin/history",
+        "/admin/tokens",
+    ] {
+        let (s, _) = alice.call("GET", path, &tok, None).await;
+        assert_eq!(s, 403, "{path}");
+    }
+    for (path, body) in [
+        ("/admin/outbound", json!({ "handle": bob.handle, "mode": "auto" })),
+        ("/admin/ui-code", json!({})),
+        ("/admin/tokens", json!({ "name": "x", "scope": "agent" })),
+        (
+            "/agent/send",
+            json!({ "to": bob.handle, "type": "note@1", "body": { "text": "x" } }),
+        ),
+    ] {
+        let (s, _) = alice.call("POST", path, &tok, Some(body)).await;
+        assert_eq!(s, 403, "{path}");
+    }
+    let (s, _) = alice.call("GET", "/agent/received", &tok, None).await;
+    assert_eq!(s, 403);
+    // It can reject one send and approve another, once each.
+    let (s, _) = alice
+        .call("POST", &format!("/admin/approvals/{id}/approve"), &tok, None)
+        .await;
+    assert_eq!(s, 200);
+    let (s, _) = alice
+        .call("POST", &format!("/admin/approvals/{id}/approve"), &tok, None)
+        .await;
+    assert_eq!(s, 404, "approving twice must not queue it twice");
+    // An agent token can't use the approval endpoints, and a sends token is listed (never its secret).
+    let (s, _) = alice.call("GET", "/admin/approvals", &agent, None).await;
+    assert_eq!(s, 403);
+    let (_, toks) = alice.admin("GET", "/admin/tokens", None).await;
+    assert!(toks["tokens"].as_array().unwrap().iter().any(|x| x["scope"] == "sends"));
+    // A scope that doesn't exist is refused.
+    let (s, _) = alice
+        .admin(
+            "POST",
+            "/admin/tokens",
+            Some(json!({ "name": "y", "scope": "approver" })),
+        )
+        .await;
+    assert_eq!(s, 400);
+}
+
+#[tokio::test]
+async fn the_page_can_ask_whether_a_newer_release_is_out() {
+    let n = spawn("solo").await;
+    let tok = sign_in(&n).await;
+    let (s, u) = n.call("GET", "/admin/update", &tok, None).await;
+    assert_eq!(s, 200, "{u}");
+    assert_eq!(u["current"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(u["update_available"], false);
+    // Test nodes never go to the internet for it.
+    assert_eq!(u["check_enabled"], false);
+    // An agent token can't read it, and an unauthenticated caller neither.
+    let (_, a) = n
+        .admin(
+            "POST",
+            "/admin/tokens",
+            Some(json!({ "name": "agent", "scope": "agent" })),
+        )
+        .await;
+    let (s, _) = n.call("GET", "/admin/update", a["token"].as_str().unwrap(), None).await;
+    assert_eq!(s, 403);
+    // And the page carries the element the banner is drawn in.
+    let html = reqwest::get(format!("{}/ui", n.private))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains(r#"id="update""#));
+}
+
+/// A fresh install from a copy of `.env.example` passes every optional setting as a blank variable. The node must start.
+#[test]
+fn a_fresh_node_starts_with_every_optional_setting_blank() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_messagentic"))
+        .args(["--data"])
+        .arg(dir.path().join("n"))
+        .arg("init")
+        .env("MESSAGENTIC_HANDLE", "a@example.com")
+        .env("MESSAGENTIC_WEBHOOK_URL", "")
+        .env("MESSAGENTIC_WEBHOOK_SECRET", "")
+        .env("MESSAGENTIC_NOTIFY_URL", "")
+        .env("MESSAGENTIC_NOTIFY_MESSAGES", "")
+        .env("MESSAGENTIC_PRIVATE_HOSTS", "")
+        .env("MESSAGENTIC_HISTORY_DAYS", "")
+        .env("MESSAGENTIC_URL", "")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("n/config.json")).unwrap()).unwrap();
+    assert_eq!(cfg["webhook_url"], serde_json::Value::Null);
+    assert_eq!(cfg["notify_url"], serde_json::Value::Null);
+    assert_eq!(cfg["url"], "https://example.com");
+    assert_eq!(cfg["history_days"], 30);
+    assert_eq!(cfg["notify_messages"], true);
+}

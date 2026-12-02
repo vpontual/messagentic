@@ -358,6 +358,7 @@ async fn deliver(State(n): State<Shared>, Json(r): Json<DeliverReq>) -> Result<(
             |x| x.get(0),
         )?;
         if failures >= contact.quota * FAILURES_PER_QUOTA {
+            super::audit_refusal(&db, &contact.handle, "rate_limited (too many failed attempts today)");
             return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
         }
         let delivered: i64 = db.query_row(
@@ -368,6 +369,7 @@ async fn deliver(State(n): State<Shared>, Json(r): Json<DeliverReq>) -> Result<(
             |x| x.get(0),
         )?;
         if delivered >= contact.quota {
+            super::audit_refusal(&db, &contact.handle, "quota_exceeded (daily message limit reached)");
             return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"));
         }
     }
@@ -396,6 +398,11 @@ async fn deliver(State(n): State<Shared>, Json(r): Json<DeliverReq>) -> Result<(
             return Err(e);
         }
         Err(e) => {
+            super::audit_refusal(
+                &n.db.locked(),
+                &contact.handle,
+                &format!("could not be read ({})", e.code),
+            );
             let mut body = json!({ "error": e.code });
             // Only a refused *commit* gets our signed epoch, bound to the message we refused:
             // the sender can tell "already applied" from "refused" for its own commit.
@@ -415,6 +422,7 @@ async fn deliver(State(n): State<Shared>, Json(r): Json<DeliverReq>) -> Result<(
         Err(e) if e.status.is_client_error() => {
             // A definite rejection: remember it so a resend gets the same answer.
             record_failure(&n, &gid)?;
+            super::audit_refusal(&n.db.locked(), &contact.handle, &format!("refused ({})", e.code));
             n.db.locked().execute(
                 "INSERT OR IGNORE INTO processed (group_id, digest, status, body, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![

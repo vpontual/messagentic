@@ -325,7 +325,7 @@ pub(super) async fn connections(State(n): State<Shared>, h: HeaderMap) -> Result
 }
 
 pub(super) async fn approvals(State(n): State<Shared>, h: HeaderMap) -> Result<Json<Value>, Error> {
-    auth(&n, &h, "approver")?;
+    super::auth_any(&n, &h, &["approver", "sends"])?;
     let db = n.db.locked();
     let mut st = db.prepare(
         "SELECT id, handle, envelope, requested_by, created FROM approvals
@@ -346,7 +346,7 @@ pub(super) async fn approval_approve(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Error> {
-    auth(&n, &h, "approver")?;
+    let who = super::auth_any(&n, &h, &["approver", "sends"])?;
     let row: Option<(Vec<u8>, String, String)> = n
         .db
         .locked()
@@ -376,7 +376,7 @@ pub(super) async fn approval_approve(
     }
     super::enqueue(&tx, &gid, &url, super::Outgoing::App(&env_json), env.expires)?;
     tx.commit()?;
-    audit(&db, "send_approved", &format!("{} id {}", env.kind, env.id));
+    audit(&db, "send_approved", &format!("{} id {} by {}", env.kind, env.id, who));
     Ok(Json(json!({ "status": "queued" })))
 }
 
@@ -385,7 +385,7 @@ pub(super) async fn approval_reject(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Error> {
-    auth(&n, &h, "approver")?;
+    let who = super::auth_any(&n, &h, &["approver", "sends"])?;
     let db = n.db.locked();
     let c = db.execute(
         "UPDATE approvals SET state = 'rejected' WHERE id = ?1 AND state = 'pending'",
@@ -394,7 +394,7 @@ pub(super) async fn approval_reject(
     if c == 0 {
         return Err(Error::not_found("no_approval"));
     }
-    audit(&db, "send_rejected", &id);
+    audit(&db, "send_rejected", &format!("{id} by {who}"));
     Ok(Json(json!({ "status": "rejected" })))
 }
 
@@ -410,17 +410,17 @@ pub(super) async fn create_token(
     Json(r): Json<TokenReq>,
 ) -> Result<Json<Value>, Error> {
     auth(&n, &h, "admin")?;
-    if r.scope != "agent" || r.name.is_empty() || r.name.len() > 64 {
+    if !["agent", "sends"].contains(&r.scope.as_str()) || r.name.is_empty() || r.name.len() > 64 {
         return Err(Error::bad("bad_token_request"));
     }
     let tok = b64e(&random_bytes(32));
     let db = n.db.locked();
     db.execute(
-        "INSERT INTO tokens (hash, name, scope, created) VALUES (?1,?2,'agent',?3)",
-        params![token_hash(&tok), r.name, now()],
+        "INSERT INTO tokens (hash, name, scope, created) VALUES (?1,?2,?3,?4)",
+        params![token_hash(&tok), r.name, r.scope, now()],
     )?;
-    audit(&db, "token_created", &r.name);
-    Ok(Json(json!({ "token": tok, "name": r.name, "scope": "agent" })))
+    audit(&db, "token_created", &format!("{} ({})", r.name, r.scope));
+    Ok(Json(json!({ "token": tok, "name": r.name, "scope": r.scope })))
 }
 
 #[derive(Deserialize)]
@@ -517,6 +517,11 @@ pub(super) async fn disconnect(
             "UPDATE approvals SET state = 'cancelled' WHERE group_id = ?1 AND state = 'pending'",
             [&gid],
         )?;
+        // Approved or automatic sends that had not gone out will never go now: say so, not "sending".
+        tx.execute(
+            "UPDATE approvals SET delivery = 'failed' WHERE group_id = ?1 AND state IN ('approved', 'auto') AND delivery = ''",
+            [&gid],
+        )?;
         tx.commit()?;
     }
     n.mls.locked().delete_group(&gid)?;
@@ -533,7 +538,11 @@ pub(super) async fn history(State(n): State<Shared>, h: HeaderMap) -> Result<Jso
     let mut out: Vec<(i64, Value)> = Vec::new();
     let mut st = db.prepare(
         "SELECT id, handle, envelope, requested_by, created, state, delivery, delivered_at
-         FROM approvals ORDER BY created DESC LIMIT 500",
+         FROM approvals WHERE state = 'pending'
+         UNION ALL
+         SELECT * FROM (SELECT id, handle, envelope, requested_by, created, state, delivery, delivered_at
+           FROM approvals WHERE state != 'pending' ORDER BY created DESC LIMIT 500)
+         ORDER BY created DESC",
     )?;
     for row in st.query_map([], |x| {
         Ok((

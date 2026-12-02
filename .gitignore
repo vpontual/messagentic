@@ -1,5 +1,7 @@
-node/target/
-messagentic-data/
 *.db
-.env
 deploy/compose.override.yml
+.env
+messagentic-data/
+node/target/
+*.pyc
+__pycache__/
