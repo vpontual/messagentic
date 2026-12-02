@@ -643,3 +643,77 @@ async fn a_receiver_that_says_handled_has_the_message_marked_read_and_one_that_d
         .collect();
     assert_eq!(read.iter().filter(|r| **r).count(), 1, "{read:?}");
 }
+
+/// The page has an icon, a favicon and an install icon, and everything the page and its manifest point at is actually served, as the right kind of file.
+#[tokio::test]
+async fn the_page_has_an_icon_and_everything_it_points_at_is_served() {
+    let n = spawn("solo").await;
+    let html = reqwest::get(format!("{}/ui", n.private))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for link in [
+        r#"rel="icon" href="/ui/favicon.svg""#,
+        r#"rel="icon" href="/ui/favicon.ico""#,
+        r#"rel="apple-touch-icon" href="/ui/apple-touch-icon.png""#,
+    ] {
+        assert!(html.contains(link), "the page must carry {link}");
+    }
+    let manifest: serde_json::Value = reqwest::get(format!("{}/ui/manifest.webmanifest", n.private))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let icons = manifest["icons"].as_array().unwrap();
+    assert!(
+        icons.iter().any(|i| i["purpose"] == "maskable"),
+        "an installable icon that survives a round or squircle mask"
+    );
+    assert!(icons.iter().any(|i| i["sizes"] == "192x192") && icons.iter().any(|i| i["sizes"] == "512x512"));
+    let mut paths: Vec<String> = icons.iter().map(|i| i["src"].as_str().unwrap().to_string()).collect();
+    paths.extend(
+        [
+            "/ui/favicon.svg",
+            "/ui/favicon.ico",
+            "/ui/apple-touch-icon.png",
+            "/favicon.ico",
+        ]
+        .map(String::from),
+    );
+    for path in paths {
+        let r = reqwest::get(format!("{}{path}", n.private)).await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{path}");
+        let kind = r.headers()["content-type"].to_str().unwrap().to_string();
+        assert!(
+            r.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("default-src 'none'"),
+            "{path}"
+        );
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff", "{path}");
+        let bytes = r.bytes().await.unwrap();
+        match path.rsplit('.').next().unwrap() {
+            "png" => {
+                assert_eq!(kind, "image/png", "{path}");
+                assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "{path} is a real PNG");
+            }
+            "ico" => {
+                assert_eq!(kind, "image/x-icon", "{path}");
+                assert_eq!(&bytes[..4], &[0, 0, 1, 0], "{path} is a real icon file");
+            }
+            "svg" => {
+                assert_eq!(kind, "image/svg+xml", "{path}");
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                assert!(
+                    text.contains("<svg") && !text.contains("<script") && !text.contains("onload"),
+                    "{path} is plain, script-free SVG"
+                );
+            }
+            other => panic!("unexpected icon type {other}"),
+        }
+    }
+}

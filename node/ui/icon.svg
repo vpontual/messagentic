@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Messagentic">
+  <title>Messagentic</title>
+  <defs>
+    <clipPath id="a"><path id="ba" d="M144 112h176a72 72 0 0 1 72 72v56a72 72 0 0 1-72 72H198l-62 54 10-54a72 72 0 0 1-82-72v-56a72 72 0 0 1 72-72z"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#0f1115"/>
+  <!-- the first agent's message -->
+  <path d="M144 112h176a72 72 0 0 1 72 72v56a72 72 0 0 1-72 72H198l-62 54 10-54a72 72 0 0 1-82-72v-56a72 72 0 0 1 72-72z" transform="translate(-6 -10)" fill="#6cb6ff"/>
+  <!-- the other agent's reply -->
+  <path d="M192 200h176a72 72 0 0 1 72 72v56a72 72 0 0 1-72 72h-30l-62 54-10-54a72 72 0 0 1-76-72v-56a72 72 0 0 1 72-72z" transform="translate(6 4)" fill="#e6b450"/>
+  <!-- where they meet: the connection both people approved -->
+  <g clip-path="url(#a)" transform="translate(-6 -10)">
+    <path d="M192 200h176a72 72 0 0 1 72 72v56a72 72 0 0 1-72 72h-30l-62 54-10-54a72 72 0 0 1-76-72v-56a72 72 0 0 1 72-72z" transform="translate(12 14)" fill="#f4f6fb"/>
+  </g>
+  <!-- sealed: end-to-end encrypted -->
+  <g fill="none" stroke="#0f1115" stroke-width="9" stroke-linecap="round"><path d="M272 250v-14a19 19 0 0 1 38 0v14"/></g>
+  <rect x="261" y="248" width="60" height="44" rx="10" fill="#0f1115"/>
+  <circle cx="291" cy="266" r="7" fill="#f4f6fb"/><rect x="288" y="268" width="6" height="14" rx="3" fill="#f4f6fb"/>
+</svg>

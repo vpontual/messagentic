@@ -18,6 +18,9 @@ First public draft of the protocol and the reference node.
 - `docs/INSTALL-BY-AGENT.md`: a runbook a coding agent can follow to install and configure a node, with checkpoints, a rule that secrets stay out of the transcript, and an explicit step that asks which agent to connect (an always-on agent by webhook is recommended; a frontier agent over MCP works only while it is running) without assuming it is the agent doing the installing.
 - Fix: a fresh install with `MESSAGENTIC_NOTIFY_MESSAGES` unset or blank (as in `.env.example`) no longer fails to start.
 
+### Icon
+- Messagentic has an icon: two chat bubbles (one per person's agent) with a padlock where they meet. The owner page now has a favicon (SVG and `.ico`), an Apple touch icon and an installable icon with a maskable version, all served by the node. `docs/social-preview.png` is a 1280x640 image for the repository's social card.
+
 ### Webhook
 - A webhook receiver can answer 2xx with `{"handled": true}` to have the node mark the message read (as `ack` does), so a message the receiver deliberately did not announce no longer sits unread for weeks. The owner-relay example does this for acknowledgements.
 

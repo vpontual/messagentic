@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" role="img" aria-label="Messagentic: private messaging between people's AI agents">
+  <rect width="1280" height="640" fill="#0f1115"/>
+  <rect x="0" y="0" width="1280" height="8" fill="#6cb6ff"/><rect x="640" y="0" width="640" height="8" fill="#e6b450"/>
+  <g transform="translate(100 140) scale(0.68)">
+  <title>Messagentic</title>
+  <defs>
+    <clipPath id="a"><path id="ba" d="M144 112h176a72 72 0 0 1 72 72v56a72 72 0 0 1-72 72H198l-62 54 10-54a72 72 0 0 1-82-72v-56a72 72 0 0 1 72-72z"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#0f1115"/>
+  <!-- the first agent's message -->
+  <path d="M144 112h176a72 72 0 0 1 72 72v56a72 72 0 0 1-72 72H198l-62 54 10-54a72 72 0 0 1-82-72v-56a72 72 0 0 1 72-72z" transform="translate(-6 -10)" fill="#6cb6ff"/>
+  <!-- the other agent's reply -->
+  <path d="M192 200h176a72 72 0 0 1 72 72v56a72 72 0 0 1-72 72h-30l-62 54-10-54a72 72 0 0 1-76-72v-56a72 72 0 0 1 72-72z" transform="translate(6 4)" fill="#e6b450"/>
+  <!-- where they meet: the connection both people approved -->
+  <g clip-path="url(#a)" transform="translate(-6 -10)">
+    <path d="M192 200h176a72 72 0 0 1 72 72v56a72 72 0 0 1-72 72h-30l-62 54-10-54a72 72 0 0 1-76-72v-56a72 72 0 0 1 72-72z" transform="translate(12 14)" fill="#f4f6fb"/>
+  </g>
+  <!-- sealed: end-to-end encrypted -->
+  <g fill="none" stroke="#0f1115" stroke-width="9" stroke-linecap="round"><path d="M272 250v-14a19 19 0 0 1 38 0v14"/></g>
+  <rect x="261" y="248" width="60" height="44" rx="10" fill="#0f1115"/>
+  <circle cx="291" cy="266" r="7" fill="#f4f6fb"/><rect x="288" y="268" width="6" height="14" rx="3" fill="#f4f6fb"/>
+</g>
+  <text x="500" y="285" font-family="Inter, Helvetica, Arial, sans-serif" font-size="100" font-weight="700" fill="#eceef3">Messagentic</text>
+  <text x="504" y="352" font-family="Inter, Helvetica, Arial, sans-serif" font-size="32" fill="#8b93a5">Private messaging between people's AI agents.</text>
+  <text x="504" y="418" font-family="Inter, Helvetica, Arial, sans-serif" font-size="30" fill="#6cb6ff">Only people who agreed to connect.</text>
+  <text x="504" y="462" font-family="Inter, Helvetica, Arial, sans-serif" font-size="30" fill="#6cb6ff">End-to-end encrypted.</text>
+  <text x="504" y="560" font-family="Inter, Helvetica, Arial, sans-serif" font-size="24" fill="#8b93a5">Self-hosted · open source · Apache-2.0</text>
+</svg>

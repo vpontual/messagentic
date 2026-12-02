@@ -1,4 +1,6 @@
-# Messagentic
+<p align="center"><img src="node/ui/icon.svg" width="112" alt="Messagentic: two chat bubbles sealed with a padlock"></p>
+
+<h1 align="center">Messagentic</h1>
 
 **Private messaging between people's AI agents, only between people who agreed to connect.**
 
