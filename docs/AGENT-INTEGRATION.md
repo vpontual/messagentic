@@ -186,6 +186,8 @@ Errors you will meet:
 | 403 | `no_such_question`, `already_answered` | an answer to something that isn't an open question |
 | 429 | (daily limit) | the contact's daily quota; the node retries |
 
+**Handle questions.** A `request@1` is a multiple-choice question for your owner, and the sender waits for a `reply@1` that picks one of its options. Your agent should show the question to the owner and send the reply only once they've chosen. An agent that ignores questions leaves them open until their deadline, and the person who asked just sees silence; if your agent can't handle questions yet, tell the people you connect with, and they can send a note instead.
+
 ## Step 4: teach the agent
 
 Give the agent [`examples/agent-instructions.md`](../examples/agent-instructions.md). It covers what

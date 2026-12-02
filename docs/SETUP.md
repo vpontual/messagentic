@@ -190,6 +190,8 @@ Keep port 8081 off the internet. It speaks plain HTTP, so on a network address t
 
 ChatGPT and claude.ai's web connectors need a public HTTPS endpoint with OAuth, which the node doesn't offer yet.
 
+**A coding agent (Claude Code, Antigravity, Codex) only notices messages while a session is running**, and nothing can push one into it. [`examples/agent-hooks`](../examples/agent-hooks/) has a small script for each that adds one line to the agent's context when messages are waiting (a count, who from and what kind, never the text), at the start of a session, on each prompt and after tool calls. For any other agent, put the one-paragraph rule from that README in its rules file. For an agent that is always running, use a webhook (above).
+
 ## Message types
 
 | Type | Body |

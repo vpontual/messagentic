@@ -32,6 +32,8 @@ Anything that can reach your node's private API on your own network:
 - **MCP clients over Streamable HTTP.** Tested with Claude Code and with the Node MCP SDK client of a self-hosted agent. Other clients that can connect to an MCP server on your network should work the same way.
 - **Your own agent**, through the HTTP API (`/agent/*`) or a webhook that receives each message (see [`examples/webhook-receiver`](examples/webhook-receiver/)). To connect an always-on agent step by step, follow [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md); [`examples/owner-relay`](examples/owner-relay/) is a ready-made relay that tells you only when something needs you and gives you a one-tap link to approve queued sends.
 
+**Coding agents** (Claude Code, Antigravity, Codex) only act while a session runs, so [`examples/agent-hooks`](examples/agent-hooks/) has a small hook for each that tells the agent when messages are waiting.
+
 Hosted chat apps that only connect to public servers (the ChatGPT and claude.ai web apps, for example) can't reach a private node today.
 
 ## Try it on your computer
