@@ -418,11 +418,13 @@ class Relay(BaseHTTPRequestHandler):
             return self.reply(400)
         if message["id"] in self.seen:
             return self.reply(200)
+        quiet = False
         try:
             if needs_owner(message):
                 tell_owner(describe(message))
             else:
-                log(f"not announced (an acknowledgement; it is still on your node): {message.get('from')}")
+                quiet = True
+                log(f"not announced (an acknowledgement): {message.get('from')}")
             handle(message)
         except Exception as error:  # the owner was not told: let the node retry
             log(f"could not tell the owner: {error}")
@@ -430,6 +432,9 @@ class Relay(BaseHTTPRequestHandler):
         self.seen[message["id"]] = None
         while len(self.seen) > 5000:
             self.seen.popitem(last=False)
+        if quiet:
+            # Tell the node this one is dealt with, so it is marked read instead of sitting unread for weeks.
+            return self.send_body(200, b'{"handled": true}', "application/json")
         self.reply(200)
 
     def agent_confirmed(self, raw: bytes) -> None:

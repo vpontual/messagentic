@@ -18,6 +18,9 @@ First public draft of the protocol and the reference node.
 - `docs/INSTALL-BY-AGENT.md`: a runbook a coding agent can follow to install and configure a node, with checkpoints, a rule that secrets stay out of the transcript, and an explicit step that asks which agent to connect (an always-on agent by webhook is recommended; a frontier agent over MCP works only while it is running) without assuming it is the agent doing the installing.
 - Fix: a fresh install with `MESSAGENTIC_NOTIFY_MESSAGES` unset or blank (as in `.env.example`) no longer fails to start.
 
+### Webhook
+- A webhook receiver can answer 2xx with `{"handled": true}` to have the node mark the message read (as `ack` does), so a message the receiver deliberately did not announce no longer sits unread for weeks. The owner-relay example does this for acknowledgements.
+
 ### Owner relay (example)
 - `examples/owner-relay/relay.py`: notifies the owner only when something needs them (acknowledgements stay on the node), sends each queued send with a signed one-tap link to a page that shows the exact message (no sign-in; opening the link sends nothing), and, if enabled, lets the owner's agent pass on a confirmation already given so the owner isn't asked twice. Tested against two real nodes.
 

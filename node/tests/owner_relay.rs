@@ -179,9 +179,28 @@ async fn the_relay_announces_what_matters_and_stays_quiet_for_acknowledgements()
     assert_eq!(got.len(), 2, "acknowledgements must not be announced: {got:?}");
     assert!(got[0].0.contains("build 42 failed"), "{got:?}");
     assert!(got[1].0.contains("Demo 2.0"), "{got:?}");
-    // The acknowledgements were still delivered: the node has all five.
+    // The relay told the node it dealt with the three acknowledgements, so they are marked read; the two that mattered are still unread.
     let (_, r) = bob.admin("GET", "/agent/received", None).await;
-    assert_eq!(r["messages"].as_array().unwrap().len(), 5);
+    let unread: Vec<String> = r["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].to_string())
+        .collect();
+    assert_eq!(unread.len(), 2, "{unread:?}");
+    assert!(
+        unread.iter().any(|b| b.contains("build 42 failed")) && unread.iter().any(|b| b.contains("Demo")),
+        "{unread:?}"
+    );
+    // And the owner's history says the acknowledgements were read.
+    let (_, h) = bob.admin("GET", "/admin/history", None).await;
+    let read = h["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["dir"] == "in" && m["read_by_agent"] == true)
+        .count();
+    assert_eq!(read, 3);
 }
 
 #[tokio::test]

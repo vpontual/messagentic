@@ -322,8 +322,19 @@ async fn push_webhooks(n: &Shared, hook: &str) -> Result<(), String> {
         }
         match req.body(payload).send().await {
             Ok(r) if r.status().is_success() => {
+                // The receiver may answer `{"handled": true}`: it dealt with the message itself (for example a pure acknowledgement it chose not
+                // to announce), so the node marks it read, exactly as if the agent had called ack. Anything else, or no body, leaves it unread.
+                let handled = match crate::net::read_limited(r, 4096).await {
+                    Ok(bytes) => {
+                        serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v["handled"] == true)
+                    }
+                    Err(_) => false,
+                };
                 n.db.locked()
-                    .execute("UPDATE received SET webhook_done = 1 WHERE id = ?1", [id])
+                    .execute(
+                        "UPDATE received SET webhook_done = 1, acked = CASE WHEN ?2 THEN 1 ELSE acked END WHERE id = ?1",
+                        params![id, handled],
+                    )
                     .map_err(|e| e.to_string())?;
             }
             Ok(r) => {

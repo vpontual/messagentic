@@ -173,7 +173,7 @@ Every delivered message is handed to the person's agent with **all strings marke
 
 A `reply@1` also carries `your_question` (§7.2), and a `request@1` carries `how_to_answer`: a ready `POST /agent/send` body (`to`, `type`, `in_reply_to`) for the answer, with `choice` to fill in.
 
-It goes by webhook POST and/or to a local store that agents read through an authenticated API. Links are never fetched automatically. Messages read by an agent are deleted after the node's history period (`history_days`, §9); unread ones wait for an agent 30 days (a log line says when one is removed).
+It goes by webhook POST and/or to a local store that agents read through an authenticated API. A webhook receiver that has handled a message completely may answer 2xx with the JSON body `{"handled": true}`; the node then marks the message read, exactly as `ack` does. Any other 2xx only records that the push was delivered. Links are never fetched automatically. Messages read by an agent are deleted after the node's history period (`history_days`, §9); unread ones wait for an agent 30 days (a log line says when one is removed).
 
 ## 9. Local APIs (implementation, not protocol)
 

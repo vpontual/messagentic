@@ -577,3 +577,69 @@ fn a_fresh_node_starts_with_every_optional_setting_blank() {
     assert_eq!(cfg["history_days"], 30);
     assert_eq!(cfg["notify_messages"], true);
 }
+
+/// A webhook that answers 200, and `{"handled": true}` for the messages that contain `quiet`.
+async fn handling_hook(quiet: &'static str) -> String {
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |body: String| async move {
+            if body.contains(quiet) {
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"handled": true}"#,
+                )
+            } else {
+                (axum::http::StatusCode::OK, [("content-type", "application/json")], "{}")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+#[tokio::test]
+async fn a_receiver_that_says_handled_has_the_message_marked_read_and_one_that_does_not_leaves_it_unread() {
+    let url = handling_hook("quiet-one").await;
+    let alice = spawn("alice").await;
+    let bob = common::spawn_with("bob", |c| c.webhook_url = Some(url.clone())).await;
+    connect(&alice, &bob).await;
+    note_to(&alice, &bob, "quiet-one").await;
+    note_to(&alice, &bob, "an ordinary message").await;
+    for _ in 0..100 {
+        let (_, h) = bob.admin("GET", "/admin/history", None).await;
+        let pushed = h["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["dir"] == "in" && m["pushed"] == true)
+            .count();
+        if pushed == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, r) = bob.admin("GET", "/agent/received", None).await;
+    let unread: Vec<String> = r["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"]["text"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        unread,
+        vec!["an ordinary message".to_string()],
+        "only the one the receiver did not handle stays unread"
+    );
+    let (_, h) = bob.admin("GET", "/admin/history", None).await;
+    let read: Vec<bool> = h["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["dir"] == "in")
+        .map(|m| m["read_by_agent"].as_bool().unwrap())
+        .collect();
+    assert_eq!(read.iter().filter(|r| **r).count(), 1, "{read:?}");
+}

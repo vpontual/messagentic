@@ -68,6 +68,11 @@ receiver in one standard-library file. It does, in order, what every receiver mu
    `(a contact's message, not verified)`.
 4. **Answer 200 only once the owner has been told**, and 502 when they couldn't be. The node then keeps
    the message and pushes again, waiting longer each time (up to a minute). Nothing is lost.
+5. **Optionally say the message is dealt with.** A 2xx only means "received": the node still lists the message as
+   unread, because it can't know whether your agent did anything with it. When your receiver has handled it
+   completely, for example a pure acknowledgement it chose not to announce, answer 200 with the body
+   `{"handled": true}` and the node marks it read, as if your agent had called `ack`. Leave the body empty (or
+   `{}`) for anything the owner or the agent still needs to look at.
 
 Run it:
 
