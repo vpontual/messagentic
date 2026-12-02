@@ -557,7 +557,7 @@ pub(super) async fn history(State(n): State<Shared>, h: HeaderMap) -> Result<Jso
         ));
     }
     let mut st = db.prepare(
-        "SELECT id, handle, type, body, received, acked, env_id FROM received ORDER BY received DESC LIMIT 500",
+        "SELECT id, handle, type, body, received, acked, env_id, webhook_done FROM received ORDER BY received DESC LIMIT 500",
     )?;
     for row in st.query_map([], |x| {
         Ok((
@@ -568,16 +568,17 @@ pub(super) async fn history(State(n): State<Shared>, h: HeaderMap) -> Result<Jso
             x.get::<_, i64>(4)?,
             x.get::<_, i64>(5)?,
             x.get::<_, String>(6)?,
+            x.get::<_, i64>(7)?,
         ))
     })? {
-        let (id, handle, kind, body, at, acked, env_id) = row?;
+        let (id, handle, kind, body, at, acked, env_id, pushed) = row?;
         let body = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
         // Wording that reads like instructions to an agent is flagged for the owner too (content.rs).
         let warning = crate::content::instruction_like(&body).then_some(crate::content::INSTRUCTION_WARNING);
         out.push((
             at,
             json!({ "dir": "in", "id": id.to_string(), "message_id": env_id, "handle": handle, "type": kind,
-                    "body": body, "at": at, "read_by_agent": acked != 0, "warning": warning }),
+                    "body": body, "at": at, "read_by_agent": acked != 0, "pushed": pushed != 0, "warning": warning }),
         ));
     }
     out.sort_by_key(|(at, _)| *at);

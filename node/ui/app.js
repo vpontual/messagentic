@@ -184,7 +184,9 @@ function bubble(m) {
   const status = m.dir === "out"
     // "asked by" names the agent that wrote it; the owner's own CLI shows as "admin" and isn't worth saying.
     ? `${outStatus(m)}${m.requested_by && m.requested_by !== "admin" ? ` · asked by ${m.requested_by}` : ""}`
-    : (m.read_by_agent ? "Read by your agent" : "Not read by your agent yet");
+    // "Read" means an agent marked it handled through the API. A successful webhook push is different: it told your agent's receiver, which may only have
+    // told you. Say which of the three it is.
+    : (m.read_by_agent ? "Read by your agent" : (m.pushed ? "Sent to your agent's webhook · not marked read yet" : "Not read by your agent yet"));
   const parts = [];
   // The node flags wording that reads like instructions to an agent; say so before the text itself.
   if (m.warning) parts.push(el("p", { class: "alert", role: "note", text: `⚠ ${m.warning}` }));

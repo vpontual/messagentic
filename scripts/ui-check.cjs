@@ -146,6 +146,7 @@ async function startNode(dir, name, pub, priv) {
     check(await page.$eval("#thread-list", (t) => t.textContent.includes("Approved by you · delivered")),
           "sent message says it was approved and delivered");
     check(await page.$$eval("#thread textarea, #thread input", (x) => x.length === 0), "thread is read-only");
+    check(await page.$eval("#thread-list", (t) => t.textContent.includes("Not read by your agent yet")), "a message with no webhook says it is not read by an agent yet");
     await page.waitForFunction(() => document.querySelectorAll("#thread-list .chip").length === 2, null, { timeout: 15000 });
     check(true, "a question shows its options as choices");
     await page.waitForFunction(() => document.querySelector("#thread-list .bubble.in .alert"), null, { timeout: 15000 });

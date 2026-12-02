@@ -307,3 +307,42 @@ async fn message_notices_can_be_turned_off() {
         .unwrap();
     assert_eq!(unannounced, 0);
 }
+
+#[tokio::test]
+async fn history_says_whether_a_message_was_pushed_to_the_agents_webhook() {
+    let (url, got) = notice_sink().await;
+    let alice = spawn("alice").await;
+    // Bob has a webhook (the sink accepts any POST); Carol has none.
+    let bob = common::spawn_with("bob", |c| c.webhook_url = Some(url.clone())).await;
+    let carol = spawn("carol").await;
+    connect(&alice, &bob).await;
+    connect(&alice, &carol).await;
+    note_to(&alice, &bob, "hello bob").await;
+    note_to(&alice, &carol, "hello carol").await;
+    let pushed = |h: &serde_json::Value| {
+        h["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["dir"] == "in")
+            .map(|m| m["pushed"].clone())
+    };
+    // Bob's node pushes within a second or two; wait for the history to show it.
+    let mut bob_pushed = serde_json::Value::Null;
+    for _ in 0..80 {
+        let (_, h) = bob.admin("GET", "/admin/history", None).await;
+        bob_pushed = pushed(&h).unwrap_or(serde_json::Value::Null);
+        if bob_pushed == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(bob_pushed, true, "a message pushed to the webhook says so");
+    assert!(!got.lock().unwrap().is_empty(), "the webhook was really called");
+    let (_, h) = carol.admin("GET", "/admin/history", None).await;
+    assert_eq!(
+        pushed(&h),
+        Some(serde_json::Value::Bool(false)),
+        "no webhook, nothing pushed"
+    );
+}
