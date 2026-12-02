@@ -162,7 +162,8 @@ Before moving on, record the choice and **which agent** it is. If you, the insta
 
    Other MCP clients take the same URL and `Authorization: Bearer <token>` header. Note that hosted chat apps (the ChatGPT and claude.ai web apps) can't reach a private node today.
 3. Set a notice so they know when something is waiting: in `.env` set `MESSAGENTIC_NOTIFY_URL` to a notification topic they own (for example an [ntfy](https://ntfy.sh) topic with a long random name) and leave `MESSAGENTIC_NOTIFY_MESSAGES` on. The notice says only how many items are waiting, never who or what.
-4. Tell them plainly what B means: open the agent to read what arrived.
+4. Ask which agent they use and set up the matching **hook** from [`examples/agent-hooks`](../examples/agent-hooks/) (Claude Code, Antigravity and Codex each have a script there, which prints its own registration with `--print-config`). It adds one line to the agent's context when messages are waiting, at the start of a session, on each prompt and after tool calls. For an agent without a hook, put the instruction-based rule from that README in its rules file. Codex asks the person to trust the hook with `/hooks`: that is their decision, so tell them to do it themselves.
+5. Tell them plainly what B means: the agent can only notice messages while a session is running, at those points; it can't be woken up. The notice topic from step 3 is what tells them to open it.
 
 ### If they chose C
 

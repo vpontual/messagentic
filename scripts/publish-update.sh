@@ -70,6 +70,10 @@ git -C "$out" show --stat --format='%h %s' HEAD | head -40
 if [[ $push -eq 1 ]]; then
   git -C "$out" push origin HEAD:main        # never --force: a non-fast-forward is refused
   echo "pushed to $remote"
+  # The two repositories share no commits, so record which of ours each public commit came from: a tag published/<public sha> on the commit that was published
+  # (best effort: the tag is for the maintainer's own records, and a failure here must not look like a failed publish).
+  pub=$(git -C "$out" rev-parse --short HEAD)
+  git -C "$here" tag "published/$pub" HEAD 2>/dev/null && git -C "$here" push -q origin "published/$pub" 2>/dev/null && echo "recorded: published/$pub = $(git -C "$here" rev-parse --short HEAD) in this repository" || true
 else
   echo "not pushed. Read it:  git -C $out show   ·   publish it:  git -C $out push origin HEAD:main"
 fi

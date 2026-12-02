@@ -21,6 +21,9 @@ First public draft of the protocol and the reference node.
 ### Icon
 - Messagentic has an icon: two chat bubbles (one per person's agent) with a padlock where they meet. The owner page now has a favicon (SVG and `.ico`), an Apple touch icon and an installable icon with a maskable version, all served by the node. `docs/social-preview.png` is a 1280x640 image for the repository's social card.
 
+### Agent hooks
+- `examples/agent-hooks`: one small script per coding agent (Claude Code, Antigravity, Codex) that tells the agent when Messagentic messages are waiting, as one line of counts, handles and kinds that never contains a message's text. Each prints its own registration (`--print-config`). Tested against real nodes, and with the real Claude Code and Antigravity CLIs.
+
 ### Webhook
 - A webhook receiver can answer 2xx with `{"handled": true}` to have the node mark the message read (as `ack` does), so a message the receiver deliberately did not announce no longer sits unread for weeks. The owner-relay example does this for acknowledgements.
 
