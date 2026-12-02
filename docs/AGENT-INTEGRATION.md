@@ -79,6 +79,19 @@ puts into a chat service is visible to that service. `RELAY_CONTENT=no` makes th
 and what kind of message it is ("rp@… sent an update. Ask me to read it."), and the agent reads the words
 from the node when the owner asks. The reference integration showed the words only in its own app.
 
+**Optional: don't announce every acknowledgement.** A notice for each "got it" gets tiresome. If you want to
+filter, do it narrowly, as the reference integration did:
+
+- Filter only the kinds that are often pure acknowledgements: **notes and answers** (`note@1`, `reply@1`).
+  **Always notify** for updates and questions (`update.announce@1`, `request@1`), for any message carrying
+  a `warning`, and for senders you can't vouch for. That's what Messagentic is for.
+- If a model makes the call, let it answer **only yes or no** (`{"notify": true|false}`) and never write
+  the notice. The notice is then built from the message by your code, so there is no model-written text for
+  a message to steer. Give it the message as fenced data and tell it to treat it that way.
+- **Fail open.** If the model is down, slow, or says anything but a clear "no", tell the owner anyway.
+- A message you don't announce is still on the node. Log the decision so the owner can audit it, and
+  make sure your agent reads the inbox (not just the notices) when asked "did anyone reply?".
+
 **The push is the message.** Its JSON is exactly what `GET /agent/received` returns for that message, so
 there is one shape to learn:
 
