@@ -12,6 +12,7 @@ mod discovery;
 pub mod federation;
 mod keys;
 mod mcp;
+mod proxy;
 mod questions;
 mod rotation;
 mod tokens;
@@ -86,6 +87,13 @@ pub struct Config {
     /// address). The MCP endpoint refuses other Host headers, to block DNS rebinding.
     #[serde(default)]
     pub private_hosts: Vec<String>,
+    /// Address of the one reverse proxy allowed in front of the private API, as this node sees it.
+    /// Off by default. Set together with `trusted_proxy_host`.
+    #[serde(default)]
+    pub trusted_proxy: Option<String>,
+    /// The host name that proxy serves over HTTPS, e.g. messagentic.home.example
+    #[serde(default)]
+    pub trusted_proxy_host: Option<String>,
 }
 
 pub const DEFAULT_HISTORY_DAYS: u32 = 30;
@@ -107,6 +115,23 @@ impl Config {
         ] {
             addr.parse::<std::net::SocketAddr>()
                 .map_err(|_| anyhow::anyhow!("{name} address must be ip:port, got {addr:?}"))?;
+        }
+        match (&self.trusted_proxy, &self.trusted_proxy_host) {
+            (None, None) => {}
+            (Some(ip), Some(host)) => {
+                anyhow::ensure!(
+                    ip.parse::<std::net::IpAddr>().is_ok_and(|ip| !ip.is_unspecified()),
+                    "trusted proxy must be one IP address, got {ip:?}"
+                );
+                anyhow::ensure!(
+                    !host.is_empty()
+                        && host
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')),
+                    "trusted proxy host must be a host name without scheme or port, got {host:?}"
+                );
+            }
+            _ => anyhow::bail!("trusted proxy needs both its address and its host name"),
         }
         for (name, url) in [
             ("url", Some(&self.url)),
@@ -409,6 +434,7 @@ pub fn private_router(node: Shared) -> Router {
         .route("/admin/session/end", post(tokens::end_session))
         .route("/ui/session", post(tokens::ui_session))
         .route("/agent/contacts", get(agent::contacts_http))
+        .route("/agent/delivery/{id}", get(agent::delivery_http))
         .route("/agent/send", post(agent::send_http))
         .route("/agent/received", get(agent::received_http))
         .route("/agent/received/{id}/ack", post(agent::ack_http))
@@ -416,11 +442,12 @@ pub fn private_router(node: Shared) -> Router {
         .with_state(node.clone())
         .merge(mcp::router(node.clone(), node.cfg.allowed_private_hosts()))
         .merge(ui::router())
+        .layer(axum::middleware::from_fn_with_state(node, proxy::admit))
 }
 
 /// The private API must never be reachable through a tunnel or CDN. Refuse any request that
 /// carries a proxy's forwarding headers, even with a valid token (defence in depth: the real
-/// control is never exposing the port).
+/// control is never exposing the port). The one exception is the owner's trusted proxy: see `proxy`.
 pub(crate) fn refuse_proxied(h: &HeaderMap) -> Result<(), Error> {
     const PROXY_HEADERS: [&str; 9] = [
         "cf-ray",
@@ -604,7 +631,7 @@ pub(crate) async fn healthz(State(n): State<Shared>) -> (StatusCode, Json<serde_
             q("SELECT COALESCE(MIN(next_try), 0) FROM outbox WHERE state = 'queued' AND kind = 'app' AND tries > 0"),
             q("SELECT COUNT(*) FROM received WHERE webhook_done = 0 AND acked = 0"),
             q("SELECT COALESCE(MIN(received), 0) FROM received WHERE webhook_done = 0 AND acked = 0"),
-            q("SELECT COUNT(*) FROM received WHERE webhook_done = 2"),
+            q("SELECT COUNT(*) FROM received WHERE webhook_done = 2 AND acked = 0"),
         )
     };
     // The delivery loop wakes every 500 ms; a minute without a pass means it is stuck or gone.
@@ -661,7 +688,11 @@ pub async fn serve(n: Shared, public: tokio::net::TcpListener, private: tokio::n
     };
     let p1 = axum::serve(public, federation::public_router(n.clone()).layer(timeout))
         .with_graceful_shutdown(wait(stop_rx.clone()));
-    let p2 = axum::serve(private, private_router(n.clone()).layer(timeout)).with_graceful_shutdown(wait(stop_rx));
+    // The peer's address lets `proxy` recognise the owner's trusted proxy.
+    let private_app = private_router(n.clone())
+        .layer(timeout)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let p2 = axum::serve(private, private_app).with_graceful_shutdown(wait(stop_rx));
     tokio::try_join!(p1, p2)?;
     tracing::info!("stopped");
     Ok(())
@@ -684,6 +715,8 @@ mod tests {
             webhook_secret: None,
             history_days: super::DEFAULT_HISTORY_DAYS,
             private_hosts: vec![],
+            trusted_proxy: None,
+            trusted_proxy_host: None,
         }
     }
 

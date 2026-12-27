@@ -5,7 +5,7 @@ use super::agent::{RECEIVED_COLUMNS, ReceivedRow};
 use super::{Shared, agent_view, audit};
 use crate::util::{Error, LockExt, b64e, now};
 use axum::http::StatusCode;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
@@ -59,8 +59,13 @@ fn prune(db: &rusqlite::Connection, history_days: u32) -> Result<(), Error> {
             UNREAD_RETENTION / 86400
         );
     }
+    // The parts of a split note (`<id>`, `<id>-2`…) stay until all are finished: they share a
+    // receipt. '.' follows '-', so the range is exactly those ids.
     db.execute(
-        "DELETE FROM approvals WHERE created <= ?1 AND (state IN ('rejected', 'expired') OR delivery != '')",
+        "DELETE FROM approvals WHERE created <= ?1 AND (state IN ('rejected', 'expired','cancelled') OR delivery != '')
+         AND NOT EXISTS (SELECT 1 FROM approvals p
+           WHERE p.id >= substr(approvals.id, 1, 24) AND p.id < substr(approvals.id, 1, 24) || '.'
+             AND p.state NOT IN ('rejected', 'expired', 'cancelled') AND p.delivery = '')",
         [t - history],
     )?;
     db.execute(
@@ -78,7 +83,7 @@ fn prune(db: &rusqlite::Connection, history_days: u32) -> Result<(), Error> {
         [t - RETENTION],
     )?;
     db.execute(
-        "UPDATE approvals SET state = 'expired' WHERE state = 'pending' AND json_extract(envelope, '$.expires') < ?1",
+        "UPDATE approvals SET state = 'expired' WHERE state = 'pending' AND json_extract(envelope, '$.expires') <= ?1",
         [t],
     )?;
     // Finished connection requests (they hold a KeyPackage) and rotation notices.
@@ -107,6 +112,49 @@ struct Queued {
     epoch: i64,
 }
 
+// Expiry is independent of retry backoff and per-contact FIFO order.
+// Remove plaintext from terminal outbox rows in the same commit as the receipt.
+fn expire_queued(db: &rusqlite::Connection, t: i64) -> Result<(), Error> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE state='queued' AND kind='app' AND expires<=?1)",
+        [t],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE approvals SET delivery='expired' WHERE delivery='' AND envelope IN
+        (SELECT envelope FROM outbox WHERE kind='app' AND state='queued' AND expires<=?1)",
+        [t],
+    )?;
+    let count = tx.execute(
+        "UPDATE outbox SET state='expired', last_error='expired', envelope=''
+        WHERE kind='app' AND state='queued' AND expires<=?1",
+        [t],
+    )?;
+    audit(&tx, "send_expired", &format!("{count} expired queued messages"));
+    tx.commit()?;
+    Ok(())
+}
+
+fn still_queued(db: &rusqlite::Connection, q: &Queued) -> Result<bool, Error> {
+    let t = now();
+    let expires: Option<i64> = db
+        .query_row(
+            "SELECT o.expires FROM outbox o JOIN connections c ON c.group_id=o.group_id
+         WHERE o.id=?1 AND o.state='queued' AND o.group_id=?2 AND o.url=c.url AND o.url=?3",
+            params![q.id, q.group_id, q.url],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if expires.is_some_and(|end| end <= t) {
+        finish(db, q, "expired", "expired")?;
+        return Ok(false);
+    }
+    Ok(expires.is_some())
+}
+
 /// One pass of background work. Public so tests can drive it.
 pub async fn tick(n: &Shared) -> Result<(), Error> {
     let due: Vec<Queued> = {
@@ -116,6 +164,7 @@ pub async fn tick(n: &Shared) -> Result<(), Error> {
             n.last_prune.store(t, Ordering::Relaxed);
             prune(&db, n.cfg.history_days)?;
         }
+        expire_queued(&db, t)?;
         let mut st = db.prepare(
             // Per connection, only the oldest queued message is eligible: messages to one
             // contact leave in the order they were queued, even across retries.
@@ -171,7 +220,14 @@ pub async fn tick(n: &Shared) -> Result<(), Error> {
         let body = json!({ "v": 1, "group": b64e(&q.group_id), "msg": b64e(&msg) });
         let target = format!("{}/messagentic/v1/deliver", q.url);
         let res = match n.out.client_for(&target).await {
-            Ok(c) => c.post(&target).json(&body).send().await.map_err(|e| e.to_string()),
+            Ok(c) => {
+                // Resolving this host or delivering to an earlier peer can
+                // take seconds. Check revocation and expiry again after I/O.
+                if q.kind == "app" && !still_queued(&n.db.locked(), &q)? {
+                    continue;
+                }
+                c.post(&target).json(&body).send().await.map_err(|e| e.to_string())
+            }
             Err(e) => Err(e.code),
         };
         // Read everything we need from the response before taking the database lock.
@@ -190,20 +246,23 @@ pub async fn tick(n: &Shared) -> Result<(), Error> {
             }
             Err(e) => Err(e),
         };
-        let db = n.db.locked();
+        let mut db = n.db.locked();
         match outcome {
             Ok((status, _)) if status == StatusCode::ACCEPTED => {
                 if q.kind == "commit" && !n.mls.locked().confirm_update(&q.group_id, q.epoch as u64)? {
                     audit(&db, "commit_already_confirmed", &format!("outbox {}", q.id));
                 }
-                db.execute("DELETE FROM outbox WHERE id = ?1", [q.id])?;
-                super::confirm_connection(&db, &q.group_id)?;
+                // Never lose the receipt between dropping the queued item and recording acceptance.
+                let tx = db.transaction()?;
+                tx.execute("DELETE FROM outbox WHERE id = ?1", [q.id])?;
+                super::confirm_connection(&tx, &q.group_id)?;
                 if q.kind == "app" {
-                    db.execute(
+                    tx.execute(
                         "UPDATE approvals SET delivery = 'delivered', delivered_at = ?2 WHERE envelope = ?1",
                         params![q.envelope, now()],
                     )?;
                 }
+                tx.commit()?;
                 audit(&db, "sent", &format!("outbox {} ({}) to {}", q.id, q.kind, q.url));
             }
             // The contact is catching up with a key update: retry soon, backing off (2 s
@@ -290,6 +349,19 @@ fn is_rejection(status: StatusCode) -> bool {
     status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT && status != StatusCode::TOO_MANY_REQUESTS
 }
 
+// Keep the retry series in the existing field so a restart preserves the
+// backoff. Positive counts (including all legacy values) are temporary.
+// Only consecutive, definite client refusals count towards parking.
+fn webhook_failure(db: &rusqlite::Connection, id: i64, status: StatusCode) -> rusqlite::Result<(i64, bool)> {
+    let series: i64 = db.query_row(
+        "UPDATE received SET webhook_tries = CASE WHEN ?2 THEN min(webhook_tries,0)-1
+         ELSE max(webhook_tries,0)+1 END WHERE id=?1 RETURNING webhook_tries",
+        params![id, is_rejection(status)],
+        |r| r.get(0),
+    )?;
+    Ok((series.abs(), series <= -WEBHOOK_MAX_TRIES))
+}
+
 /// Push each received message the agent hasn't been given or read yet, oldest first. If the
 /// agent can't be reached at all the pass stops (the rest would fail the same way). If it
 /// answers with an error for one message, that message waits its own turn and the ones
@@ -340,14 +412,8 @@ async fn push_webhooks(n: &Shared, hook: &str) -> Result<(), String> {
             Ok(r) => {
                 let status = r.status();
                 let db = n.db.locked();
-                let tries: i64 = db
-                    .query_row(
-                        "UPDATE received SET webhook_tries = webhook_tries + 1 WHERE id = ?1 RETURNING webhook_tries",
-                        [id],
-                        |x| x.get(0),
-                    )
-                    .map_err(|e| e.to_string())?;
-                if tries >= WEBHOOK_MAX_TRIES && is_rejection(status) {
+                let (tries, park) = webhook_failure(&db, id, status).map_err(|e| e.to_string())?;
+                if park {
                     db.execute("UPDATE received SET webhook_done = 2 WHERE id = ?1", [id])
                         .map_err(|e| e.to_string())?;
                     audit(
@@ -475,21 +541,23 @@ fn retry_later(db: &rusqlite::Connection, q: &Queued, err: &str) -> Result<(), E
 /// (or the contact's signed epoch statement confirms it). The plaintext of an
 /// application message is not kept once it's final.
 fn finish(db: &rusqlite::Connection, q: &Queued, state: &str, err: &str) -> Result<(), Error> {
+    let tx = db.unchecked_transaction()?;
     if q.kind == "app" && !q.envelope.is_empty() {
-        db.execute(
-            "UPDATE approvals SET delivery = ?2 WHERE envelope = ?1",
+        tx.execute(
+            "UPDATE approvals SET delivery = ?2 WHERE delivery = '' AND envelope = ?1",
             params![q.envelope, state],
         )?;
     }
-    db.execute(
+    tx.execute(
         "UPDATE outbox SET state = ?2, last_error = ?3, envelope = '' WHERE id = ?1",
         params![q.id, state, err],
     )?;
     audit(
-        db,
+        &tx,
         &format!("send_{state}"),
         &format!("outbox {} ({}): {err}", q.id, q.kind),
     );
+    tx.commit()?;
     Ok(())
 }
 
@@ -602,5 +670,71 @@ mod tests {
         for not in [408, 429, 500, 502, 503, 504] {
             assert!(!is_rejection(StatusCode::from_u16(not).unwrap()), "{not}");
         }
+    }
+    #[test]
+    fn outage_and_backpressure_do_not_consume_the_rejection_budget() {
+        let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+        db.execute(
+            "INSERT INTO received(group_id,handle,type,body,received) VALUES (X'01','a','note@1','{}',0)",
+            [],
+        )
+        .unwrap();
+        for i in 1..=15 {
+            assert_eq!(
+                webhook_failure(&db, 1, StatusCode::SERVICE_UNAVAILABLE).unwrap(),
+                (i, false)
+            );
+        }
+        assert_eq!(webhook_failure(&db, 1, StatusCode::BAD_REQUEST).unwrap(), (1, false));
+        assert_eq!(
+            webhook_failure(&db, 1, StatusCode::TOO_MANY_REQUESTS).unwrap(),
+            (1, false)
+        );
+        for i in 1..=12 {
+            assert_eq!(webhook_failure(&db, 1, StatusCode::BAD_REQUEST).unwrap(), (i, i == 12));
+        }
+    }
+
+    #[test]
+    fn expired_messages_never_wait_for_the_queue_head_and_terminal_writes_are_atomic() {
+        let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+        for (id, expires) in [(1, 200), (2, 100)] {
+            db.execute(
+                "INSERT INTO approvals(id,group_id,handle,envelope,requested_by,created,state)
+                VALUES (?1,X'01','a',?1,'tester',0,'auto')",
+                [id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO outbox(id,group_id,url,msg,expires,next_try,kind,envelope)
+                VALUES (?1,X'01','test',X'',?2,300,'app',?1)",
+                [id, expires],
+            )
+            .unwrap();
+        }
+        expire_queued(&db, 100).unwrap();
+        let state = |id: i64| -> (String, String, String) {
+            db.query_row(
+                "SELECT delivery,o.state,o.envelope FROM approvals a JOIN outbox o ON o.id=a.id WHERE o.id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(state(2), ("expired".into(), "expired".into(), "".into()));
+        db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON outbox BEGIN SELECT RAISE(ABORT,'fault'); END;")
+            .unwrap();
+        let q = Queued {
+            id: 1,
+            group_id: vec![1],
+            url: "test".into(),
+            kind: "app".into(),
+            msg: vec![],
+            envelope: "1".into(),
+            tries: 0,
+            epoch: 0,
+        };
+        assert!(finish(&db, &q, "failed", "test").is_err());
+        assert_eq!(state(1), ("".into(), "queued".into(), "1".into()));
     }
 }

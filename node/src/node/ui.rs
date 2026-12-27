@@ -5,7 +5,7 @@
 
 use axum::Router;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Redirect};
 use axum::routing::get;
 
 const INDEX: &str = include_str!("../../ui/index.html");
@@ -53,6 +53,9 @@ fn image(content_type: &'static str, body: &'static [u8]) -> impl IntoResponse {
 
 pub fn router() -> Router {
     Router::new()
+        // The bare address opens the page. Temporary, so browsers don't remember it for ever.
+        .route("/", get(|| async { Redirect::temporary("/ui") }))
+        .route("/ui/", get(|| async { Redirect::temporary("/ui") }))
         .route("/ui", get(|| async { asset("text/html; charset=utf-8", INDEX) }))
         .route(
             "/ui/app.js",

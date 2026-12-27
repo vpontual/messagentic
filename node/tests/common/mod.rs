@@ -40,6 +40,8 @@ pub async fn spawn_with(name: &str, adjust: impl FnOnce(&mut Config)) -> TestNod
         insecure_dev: true,
         webhook_url: None,
         private_hosts: vec![],
+        trusted_proxy: None,
+        trusted_proxy_host: None,
         notify_url: None,
         notify_messages: true,
         webhook_secret: None,

@@ -29,7 +29,7 @@ async fn agent_uses_node_through_mcp() {
     let token = t["token"].as_str().unwrap().to_string();
 
     let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", bob.private)).auth_header(token),
+        StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", bob.private)).auth_header(token.clone()),
     );
     let client = ClientConfig::default().serve(transport).await.expect("MCP handshake");
 
@@ -66,7 +66,8 @@ async fn agent_uses_node_through_mcp() {
     assert_eq!(text_of(&r)["contacts"][0]["handle"], alice.handle);
 
     // Send → waits for the owner's approval, attributed to the agent's token name.
-    let args = json!({ "to": alice.handle, "type": "note@1", "body": { "text": "via mcp" } });
+    let key = "ab".repeat(32);
+    let args = json!({ "receipt_key":key,"to": alice.handle, "type": "note@1", "body": { "text": "via mcp" } });
     let r = client
         .call_tool(CallToolRequestParams::new("messagentic_send").with_arguments(args.as_object().unwrap().clone()))
         .await
@@ -76,6 +77,32 @@ async fn agent_uses_node_through_mcp() {
     let (_, pending) = bob.admin("GET", "/admin/approvals", None).await;
     assert_eq!(pending["approvals"][0]["requested_by"], "test-agent");
     assert_eq!(pending["approvals"][0]["envelope"]["body"]["text"], "via mcp");
+
+    let sent = text_of(&r);
+    let approval = sent["approval"].as_str().unwrap();
+    let path = format!("/agent/delivery/{key}");
+    assert_eq!(
+        bob.call("GET", &path, &token, None).await,
+        (200, json!({"receipt_key":key,"status":"pending"}))
+    );
+    let (_, other) = bob
+        .admin(
+            "POST",
+            "/admin/tokens",
+            Some(json!({"name":"test-agent","scope":"agent"})),
+        )
+        .await;
+    let hidden = bob.call("GET", &path, other["token"].as_str().unwrap(), None).await;
+    assert_eq!(hidden.0, 404);
+    assert_eq!(
+        hidden,
+        bob.call("GET", &format!("/agent/delivery/{}", "cc".repeat(32)), &token, None)
+            .await
+    );
+    assert_eq!(bob.call("GET", &path, "bad", None).await.0, 401);
+    bob.admin("POST", &format!("/admin/approvals/{approval}/reject"), None)
+        .await;
+    assert_eq!(bob.call("GET", &path, &token, None).await.1["status"], "rejected");
 
     // A bad body is reported to the model as a tool error, not a protocol failure.
     let bad = json!({ "to": alice.handle, "type": "note@1", "body": { "text": "x", "cmd": "y" } });
@@ -94,7 +121,7 @@ async fn agent_uses_node_through_mcp() {
             "POST",
             "/agent/send",
             at["token"].as_str().unwrap(),
-            Some(json!({ "to": bob.handle, "type": "note@1", "body": { "text": "hello agent" } })),
+            Some(json!({ "receipt_key":key,"to": bob.handle, "type": "note@1", "body": { "text": "hello agent" } })),
         )
         .await;
     alice
@@ -118,6 +145,24 @@ async fn agent_uses_node_through_mcp() {
     }
     assert_eq!(got["messages"][0]["body"]["text"], "hello agent");
     assert_eq!(got["messages"][0]["untrusted"], true);
+
+    let mut receipt = Value::Null;
+    for _ in 0..40 {
+        receipt = alice
+            .call(
+                "GET",
+                &format!("/agent/delivery/{key}"),
+                at["token"].as_str().unwrap(),
+                None,
+            )
+            .await
+            .1;
+        if receipt["status"] == "delivered" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(receipt, json!({"receipt_key":key,"status":"delivered"}));
 
     let id = got["messages"][0]["id"].as_i64().unwrap();
     let r = client

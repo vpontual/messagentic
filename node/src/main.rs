@@ -56,6 +56,12 @@ struct InitArgs {
     /// Comma-separated extra host names agents use for the private API (e.g. a LAN address).
     #[arg(long, env = "MESSAGENTIC_PRIVATE_HOSTS", value_delimiter = ',')]
     private_hosts: Vec<String>,
+    /// IP address of the one reverse proxy allowed in front of the private API ("off" removes it).
+    #[arg(long, env = "MESSAGENTIC_TRUSTED_PROXY")]
+    trusted_proxy: Option<String>,
+    /// Host name that proxy serves over HTTPS.
+    #[arg(long, env = "MESSAGENTIC_TRUSTED_PROXY_HOST")]
+    trusted_proxy_host: Option<String>,
     /// Allow http:// peers and private addresses. Local development only.
     #[arg(long, env = "MESSAGENTIC_INSECURE_DEV", default_value_t = false)]
     insecure_dev: bool,
@@ -75,6 +81,11 @@ fn nonblank(v: &Option<String>) -> Option<String> {
     v.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// `MESSAGENTIC_TRUSTED_PROXY=off` removes the trusted proxy, whatever its host name says.
+fn is_off(v: &Option<String>) -> bool {
+    v.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("off"))
+}
+
 /// Whole days, and a blank value means the default.
 fn days_or_blank(s: &str) -> Result<u32, String> {
     if s.trim().is_empty() {
@@ -92,6 +103,8 @@ impl InitArgs {
             .rsplit_once('@')
             .context("handle must look like name@host")?;
         let scheme = if self.insecure_dev { "http" } else { "https" };
+        let proxy = nonblank(&self.trusted_proxy);
+        let proxy_host = nonblank(&self.trusted_proxy_host).filter(|_| proxy.is_some() && !is_off(&proxy));
         let url = nonblank(&self.url).unwrap_or_else(|| format!("{scheme}://{host}"));
         Ok(Config {
             handle: self.handle.clone(),
@@ -106,6 +119,8 @@ impl InitArgs {
                 .map(|h| h.trim().to_string())
                 .filter(|h| !h.is_empty())
                 .collect(),
+            trusted_proxy: proxy.filter(|p| !p.eq_ignore_ascii_case("off")),
+            trusted_proxy_host: proxy_host,
             notify_url: nonblank(&self.notify_url),
             notify_messages: self.notify_messages,
             webhook_secret: nonblank(&self.webhook_secret),
@@ -285,6 +300,20 @@ fn apply_env_overrides(data: &Path) -> anyhow::Result<()> {
             .map(String::from)
             .collect();
     }
+    if let Some(v) = var("MESSAGENTIC_TRUSTED_PROXY") {
+        cfg.trusted_proxy = Some(v.trim().to_string());
+    }
+    if let Some(v) = var("MESSAGENTIC_TRUSTED_PROXY_HOST") {
+        cfg.trusted_proxy_host = Some(v.trim().to_string());
+    }
+    if is_off(&cfg.trusted_proxy) {
+        cfg.trusted_proxy = None;
+        cfg.trusted_proxy_host = None;
+    }
+    // A leftover host name must not stop the node: without an address, no proxy is trusted.
+    if cfg.trusted_proxy.is_none() && cfg.trusted_proxy_host.take().is_some() {
+        tracing::warn!("MESSAGENTIC_TRUSTED_PROXY_HOST is ignored: MESSAGENTIC_TRUSTED_PROXY is not set");
+    }
     if let Some(h) = var("MESSAGENTIC_HANDLE") {
         anyhow::ensure!(
             h == cfg.handle,
@@ -352,7 +381,7 @@ async fn main() -> anyhow::Result<()> {
                     tracing::warn!(
                         "the private API ({}) speaks plain HTTP on a network address: tokens and messages \
                          cross the network unencrypted. Use it on a network you trust, or through a VPN \
-                         (Tailscale, WireGuard); requests through a proxy are refused",
+                         (Tailscale, WireGuard); requests through a proxy other than your trusted one are refused",
                         n.cfg.private_listen
                     );
                 }
@@ -490,16 +519,24 @@ async fn main() -> anyhow::Result<()> {
                 Some(json!({ "to": to, "type": kind, "body": body })),
             )
             .await?;
-            if v["status"] == "queued" {
-                println!("Sent automatically (this contact doesn't need approval). Message:");
-                print(&v["envelope"]);
-            } else {
-                println!("Waiting for approval. Exact message:");
-                print(&v["envelope"]);
-                println!(
-                    "\nApprove with: messagentic approve {}",
-                    v["approval"].as_str().unwrap_or_default()
-                );
+            // A long note is sent as several; otherwise the answer itself is the only part.
+            let one = [v.clone()];
+            let parts = v["parts"].as_array().map_or(&one[..], Vec::as_slice);
+            if parts.len() > 1 {
+                println!("Too long for one note, so it goes as {}, in order.", parts.len());
+            }
+            for p in parts {
+                if v["status"] == "queued" {
+                    println!("Sent automatically (this contact doesn't need approval). Message:");
+                    print(&p["envelope"]);
+                } else {
+                    println!("Waiting for approval. Exact message:");
+                    print(&p["envelope"]);
+                    println!(
+                        "\nApprove with: messagentic approve {}",
+                        p["approval"].as_str().unwrap_or_default()
+                    );
+                }
             }
         }
         Cmd::Received => print(&api(d, "GET", "/agent/received", None).await?),
@@ -562,13 +599,19 @@ async fn main() -> anyhow::Result<()> {
                 .rsplit_once(':')
                 .map(|(_, p)| p.to_string())
                 .unwrap_or_default();
-            let host = host
-                .or_else(|| cfg.private_hosts.first().cloned())
-                .unwrap_or_else(|| "127.0.0.1".into());
+            let base = match (host, &cfg.trusted_proxy_host) {
+                (None, Some(name)) => format!("https://{name}"),
+                (host, _) => {
+                    let host = host
+                        .or_else(|| cfg.private_hosts.first().cloned())
+                        .unwrap_or_else(|| "127.0.0.1".into());
+                    format!("http://{host}:{port}")
+                }
+            };
             let v = api(d, "POST", "/admin/ui-code", None).await?;
             println!(
                 "Open this on your phone within 10 minutes. It works once and signs that browser in\n\
-                 for 30 days (it can approve or reject, nothing else):\n\nhttp://{host}:{port}/ui#c={}\n",
+                 for 30 days (it can approve or reject, nothing else):\n\n{base}/ui#c={}\n",
                 v["code"].as_str().unwrap_or_default()
             );
         }

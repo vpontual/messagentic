@@ -166,16 +166,17 @@ function content(m) {
 }
 
 function outStatus(m) {
-  if (m.state === "pending") return "Waiting for your approval";
+  const until = m.expires ? ` until ${when(m.expires)}` : "";
+  if (m.state === "pending") return `Waiting for your approval${until}`;
   if (m.state === "rejected") return "You rejected this";
   if (m.state === "expired") return "Expired before approval";
   if (m.state === "cancelled") return "Cancelled (the connection was closed or moved)";
   if (m.state !== "approved" && m.state !== "auto") return `Not sent (${m.state})`;
-  const how = m.state === "auto" ? "Sent automatically" : "Approved by you";
-  if (m.delivery === "delivered") return `${how} · delivered ${clock(m.delivered_at)}`;
-  if (m.delivery === "failed") return `${how} · not delivered`;
-  if (m.delivery === "expired") return `${how} · not delivered (expired)`;
-  return `${how} · sending`;
+  const how = m.state === "auto" ? "Automatic send" : "Approved by you";
+  if (m.delivery === "delivered") return `${how} · delivered to recipient’s node ${clock(m.delivered_at)}`;
+  if (m.delivery === "failed") return `${how} · delivery unconfirmed · retries ended`;
+  if (m.delivery === "expired") return `${how} · delivery unconfirmed · expired`;
+  return `${how} · queued · retrying as needed${until}`;
 }
 
 function bubble(m) {
@@ -186,7 +187,7 @@ function bubble(m) {
     ? `${outStatus(m)}${m.requested_by && m.requested_by !== "admin" ? ` · asked by ${m.requested_by}` : ""}`
     // "Read" means an agent marked it handled through the API. A successful webhook push is different: it told your agent's receiver, which may only have
     // told you. Say which of the three it is.
-    : (m.read_by_agent ? "Read by your agent" : (m.pushed ? "Sent to your agent's webhook · not marked read yet" : "Not read by your agent yet"));
+    : (m.read_by_agent ? "Read by your agent" : m.push_parked ? "Webhook paused · check your agent’s receiver" : (m.pushed ? "Sent to your agent's webhook · not marked read yet" : "Not read by your agent yet"));
   const parts = [];
   // The node flags wording that reads like instructions to an agent; say so before the text itself.
   if (m.warning) parts.push(el("p", { class: "alert", role: "note", text: `⚠ ${m.warning}` }));

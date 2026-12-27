@@ -51,12 +51,14 @@ pub struct SendArgs {
     #[serde(rename = "type")]
     #[schemars(rename = "type")]
     pub kind: String,
-    /// Message body. note@1: {"text": str ≤1000}. update.announce@1: {"app": str ≤80,
+    /// Message body. note@1: {"text": str} (a long one is split for you, up to 10 notes of 1000). update.announce@1: {"app": str ≤80,
     /// "version": str ≤40, "summary": str ≤500, "link": https URL, "notes_url"?: https URL}.
-    /// request@1: {"text": str ≤1000, "options"?: [2–8 distinct str ≤200], "reply_by"?: unix
-    /// time ≤30 days ahead}. reply@1: {"in_reply_to": the question's message_id, "choice"?:
-    /// one of its options exactly, "text"?: str ≤1000}. No other fields.
+    /// request@1: {"text": str ≤1000, "options": [2–8 distinct str ≤200], "reply_by"?: unix
+    /// time ≤30 days ahead}. reply@1: {"in_reply_to": the question's message_id, "choice":
+    /// one of its options exactly}. No other fields.
     pub body: Value,
+    /// Optional fresh 32 random bytes as 64 lowercase hex characters for private HTTP receipt lookup.
+    pub receipt_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -105,6 +107,7 @@ impl MessagenticMcp {
     /// Send a message to one of your owner's contacts. For most contacts the owner approves
     /// the exact message first (status "awaiting_approval"); for contacts they set to
     /// automatic it's queued right away (status "queued"). `messagentic_contacts` says which.
+    /// Send a long note whole: it is split into numbered notes for you, listed in `parts`.
     #[tool(
         name = "messagentic_send",
         annotations(title = "Request a send", read_only_hint = false, open_world_hint = true)
@@ -115,7 +118,11 @@ impl MessagenticMcp {
         Parameters(a): Parameters<SendArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let who = agent_name(&parts);
-        agent::request_send(&self.node, &who, &a.to, &a.kind, a.body, None).map_or_else(tool_err, ok)
+        let id = match agent::receipt_id(&parts.headers, a.receipt_key.as_deref()) {
+            Ok(id) => id,
+            Err(e) => return tool_err(e),
+        };
+        agent::request_send(&self.node, &who, &a.to, &a.kind, a.body, None, id).map_or_else(tool_err, ok)
     }
 
     /// Read messages delivered to your owner that haven't been acknowledged. Every message is

@@ -113,6 +113,7 @@ async function startNode(dir, name, pub, priv) {
     await page.tap("#chats-list button.chat");
     await page.waitForSelector("#thread-list .bubble.pending");
     const shown = await page.textContent("#thread");
+    check(shown.includes("Waiting for your approval until ") && !shown.includes("Invalid Date"), "the approval has a deadline");
     check(shown.includes("Example App") && shown.includes("bob") && shown.includes("127.0.0.1:19090"), "the message waiting for approval shows its exact content and recipient");
     check(await page.$eval("#thread-list .approve", (b) => b.getAttribute("aria-label").includes("bob@127.0.0.1:19090")), "the approve button names the full recipient");
     check(await page.$eval("#thread-list .bubble.pending details pre", (p) => p.textContent.includes("A long summary")), "the exact envelope is available");
@@ -143,8 +144,9 @@ async function startNode(dir, name, pub, priv) {
     }, null, { timeout: 15000 });
     const thread = await page.$$eval("#thread-list .bubble", (bs) => bs.map((b) => b.className));
     check(thread.includes("bubble out") && thread.includes("bubble in"), "thread shows both agents' messages");
-    check(await page.$eval("#thread-list", (t) => t.textContent.includes("Approved by you · delivered")),
-          "sent message says it was approved and delivered");
+    check(await page.$eval("#thread-list", (t) => t.textContent.includes("Approved by you · delivered to recipient’s node")),
+          "sent message distinguishes node delivery from reading");
+    if (process.env.OWNER_PREVIEW) await page.screenshot({ path: process.env.OWNER_PREVIEW });
     check(await page.$$eval("#thread textarea, #thread input", (x) => x.length === 0), "thread is read-only");
     check(await page.$eval("#thread-list", (t) => t.textContent.includes("Not read by your agent yet")), "a message with no webhook says it is not read by an agent yet");
     await page.waitForFunction(() => document.querySelectorAll("#thread-list .chip").length === 2, null, { timeout: 15000 });

@@ -462,8 +462,11 @@ async fn messages_to_one_contact_arrive_in_order() {
         tries[0] >= 1 && tries[1] == 0 && tries[2] == 0,
         "only the head of the queue is attempted: {tries:?}"
     );
-    db.execute("UPDATE outbox SET url = ?1, next_try = 0", [&real_url])
+    let tx = db.unchecked_transaction().unwrap();
+    tx.execute("UPDATE connections SET url=?1", [&real_url]).unwrap();
+    tx.execute("UPDATE outbox SET url = ?1, next_try = 0", [&real_url])
         .unwrap();
+    tx.commit().unwrap();
     let (_, t) = bob
         .admin("POST", "/admin/tokens", Some(json!({ "name": "a", "scope": "agent" })))
         .await;
@@ -907,28 +910,20 @@ async fn agents_can_ask_and_answer_once() {
     assert_eq!(a["your_question"]["text"], "Dinner this week?");
     assert_eq!(a["your_question"]["options"], json!(["Thu 7pm", "Fri 8pm"]));
 
-    // A second answer is refused by Alice's node: it fails to deliver, and she still has one.
-    send_approved(
-        &bob,
-        &alice.handle,
-        "reply@1",
-        json!({ "in_reply_to": qid, "choice": "Thu 7pm" }),
-    )
-    .await;
-    let mut failed = false;
-    for _ in 0..100 {
-        let (_, h) = bob.admin("GET", "/admin/history", None).await;
-        failed = h["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["body"]["choice"] == "Thu 7pm" && m["delivery"] == "failed");
-        if failed {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(failed, "the second answer is refused");
+    // Refuse a second answer locally, before another card or send.
+    let (status, error) = bob
+        .admin(
+            "POST",
+            "/agent/send",
+            Some(json!({
+                "to":alice.handle, "type":"reply@1", "body":{"in_reply_to":qid,"choice":"Thu 7pm"}
+            })),
+        )
+        .await;
+    assert_eq!(status, 403);
+    assert_eq!(error["error"], "already_answered");
+    let (_, pending) = bob.admin("GET", "/admin/approvals", None).await;
+    assert_eq!(pending["approvals"], json!([]));
     let (_, r) = alice.admin("GET", "/agent/received", None).await;
     let answers = r["messages"]
         .as_array()
@@ -1035,6 +1030,34 @@ async fn the_daily_quota_holds_even_with_no_history() {
         node::prune_now(&bob_db, 0).unwrap();
         assert_eq!(result, "delivered", "message {text}");
     }
+    // Simulate a lost 202 after the last allowed delivery. Re-encryption
+    // changes the ciphertext, while the envelope id stays the same.
+    let alice_db = rusqlite::Connection::open(alice.data.join("messagentic.db")).unwrap();
+    let tx = alice_db.unchecked_transaction().unwrap();
+    tx.execute(
+        "UPDATE approvals SET delivery='', delivered_at=0 WHERE json_extract(envelope,'$.body.text')='two'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        tx.execute(
+            "INSERT INTO outbox(group_id,url,kind,msg,envelope,expires,next_try)
+        SELECT a.group_id,c.url,'app',X'',a.envelope,json_extract(a.envelope,'$.expires'),0
+        FROM approvals a JOIN connections c USING(group_id) WHERE json_extract(a.envelope,'$.body.text')='two'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    tx.commit().unwrap();
+    assert_eq!(outcome("two").await, "delivered");
+    assert_eq!(
+        bob_db
+            .query_row("SELECT count(*) FROM attempts WHERE kind='delivered'", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
     // The third is over Bob's quota: his node answers 429 and Alice's keeps it for later.
     alice
         .admin(
@@ -1043,7 +1066,6 @@ async fn the_daily_quota_holds_even_with_no_history() {
             Some(json!({ "to": bob.handle, "type": "note@1", "body": { "text": "three" } })),
         )
         .await;
-    let alice_db = rusqlite::Connection::open(alice.data.join("messagentic.db")).unwrap();
     let mut last = String::new();
     for _ in 0..100 {
         last = alice_db
@@ -1220,4 +1242,256 @@ async fn private_data_is_refused_and_instructions_are_flagged() {
     // Every agent is told what Messagentic is for.
     let (_, c) = alice.admin("GET", "/agent/contacts", None).await;
     assert!(c["purpose"].as_str().unwrap().contains("not for answering"));
+}
+
+#[tokio::test]
+async fn invalid_question_and_duplicate_receipt_leave_no_extra_card() {
+    let alice = spawn("alice").await;
+    let bob = spawn("bob").await;
+    connect(&alice, &bob).await;
+    let key = "af".repeat(32);
+    let request = |by: i64| {
+        json!({"to":bob.handle,"type":"request@1","receipt_key":key,
+        "body":{"text":"Ready?","options":["Yes","No"],"reply_by":by}})
+    };
+    let t = messagentic_node::util::now();
+    for by in [t - 1, t + 31 * 86400] {
+        let (s, v) = alice.admin("POST", "/agent/send", Some(request(by))).await;
+        assert_eq!((s, v["error"].as_str()), (400, Some("bad_reply_by")));
+    }
+    assert_eq!(
+        alice.admin("GET", "/admin/approvals", None).await.1["approvals"],
+        json!([])
+    );
+    let (s, v) = alice.admin("POST", "/agent/send", Some(request(t + 180))).await;
+    assert_eq!(s, 202);
+    assert_eq!(v["envelope"]["expires"], t + 180);
+    assert_eq!(alice.admin("POST", "/agent/send", Some(request(t + 180))).await.0, 409);
+    let db = rusqlite::Connection::open(alice.data.join("messagentic.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM questions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pending_answer_is_exclusive_and_rejection_releases_it() {
+    let alice = spawn("alice").await;
+    let bob = spawn("bob").await;
+    connect(&alice, &bob).await;
+    send_approved(
+        &alice,
+        &bob.handle,
+        "request@1",
+        json!({"text":"Ready?","options":["Yes","No"]}),
+    )
+    .await;
+    let got = wait_for(&bob, &bob.admin, "/agent/received", |v| {
+        v["messages"][0]["type"] == "request@1"
+    })
+    .await;
+    let qid = &got["messages"][0]["message_id"];
+    let reply = |choice: &str| json!({"to":alice.handle,"type":"reply@1","body":{"in_reply_to":qid,"choice":choice}});
+    let (s, pending) = bob.admin("POST", "/agent/send", Some(reply("Yes"))).await;
+    assert_eq!(s, 202);
+    assert_eq!(
+        bob.admin("POST", "/agent/send", Some(reply("No"))).await.1["error"],
+        "reply_pending"
+    );
+    assert_eq!(
+        bob.admin(
+            "POST",
+            &format!("/admin/approvals/{}/reject", pending["approval"].as_str().unwrap()),
+            None
+        )
+        .await
+        .0,
+        200
+    );
+    let (s, second) = bob.admin("POST", "/agent/send", Some(reply("No"))).await;
+    assert_eq!(s, 202);
+    let db = rusqlite::Connection::open(bob.data.join("messagentic.db")).unwrap();
+    db.execute("UPDATE questions SET expires=0", []).unwrap();
+    assert_eq!(
+        bob.admin(
+            "POST",
+            &format!("/admin/approvals/{}/approve", second["approval"].as_str().unwrap()),
+            None
+        )
+        .await
+        .1["error"],
+        "question_closed"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM outbox WHERE kind='app'", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_long_note_goes_as_several_in_order() {
+    let alice = spawn("alice").await;
+    let bob = spawn("bob").await;
+    connect(&alice, &bob).await;
+    let token = |n: &'static str| json!({ "name": n, "scope": "agent" });
+    let (_, t) = alice.admin("POST", "/admin/tokens", Some(token("a"))).await;
+    let agent = t["token"].as_str().unwrap().to_string();
+    let (_, t) = bob.admin("POST", "/admin/tokens", Some(token("b"))).await;
+    let bob_agent = t["token"].as_str().unwrap().to_string();
+    let para = |c: &str| c.repeat(700);
+    let long = [para("a"), para("b"), para("c")].join("\n\n");
+    let key = "ab".repeat(32);
+    let receipt = format!("/agent/delivery/{key}");
+    let msg = |text: &str, key: &str| {
+        Some(json!({ "to": bob.handle, "type": "note@1", "receipt_key": key, "body": { "text": text } }))
+    };
+    let status = |v: (u16, Value)| v.1["status"].as_str().unwrap_or_default().to_string();
+
+    // With approval: one per part, listed in order, each showing exactly what it sends.
+    let (s, v) = alice.call("POST", "/agent/send", &agent, msg(&long, &key)).await;
+    assert_eq!((s, v["status"].as_str()), (202, Some("awaiting_approval")), "{v}");
+    let ids: Vec<&str> = v["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["approval"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(v["approval"], ids[0]);
+    let (_, p) = alice.admin("GET", "/admin/approvals", None).await;
+    let listed: Vec<&str> = p["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ids);
+    for (i, c) in ["a", "b", "c"].iter().enumerate() {
+        assert_eq!(
+            p["approvals"][i]["envelope"]["body"]["text"],
+            format!("({}/3) {}", i + 1, para(c))
+        );
+    }
+    // The same reference can't send it twice.
+    assert_eq!(alice.call("POST", "/agent/send", &agent, msg(&long, &key)).await.0, 409);
+    for id in &ids[..2] {
+        alice
+            .admin("POST", &format!("/admin/approvals/{id}/approve"), None)
+            .await;
+    }
+    wait_for(&bob, &bob_agent, "/agent/received", |v| {
+        v["messages"].as_array().is_some_and(|m| m.len() == 2)
+    })
+    .await;
+    // Two parts arrived, but the note as a whole hasn't.
+    assert_eq!(status(alice.call("GET", &receipt, &agent, None).await), "pending");
+    alice
+        .admin("POST", &format!("/admin/approvals/{}/reject", ids[2]), None)
+        .await;
+    assert_eq!(status(alice.call("GET", &receipt, &agent, None).await), "rejected");
+
+    // With no history kept, a finished part stays while another is open, so the receipt and
+    // the duplicate check still see the whole note.
+    let db = rusqlite::Connection::open(alice.data.join("messagentic.db")).unwrap();
+    let key = "12".repeat(32);
+    let open = format!("/agent/delivery/{key}");
+    let (_, v) = alice.call("POST", "/agent/send", &agent, msg(&long, &key)).await;
+    let ids: Vec<String> = v["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["approval"].as_str().unwrap().into())
+        .collect();
+    alice
+        .admin("POST", &format!("/admin/approvals/{}/reject", ids[0]), None)
+        .await;
+    node::prune_now(&db, 0).unwrap();
+    assert_eq!(status(alice.call("GET", &open, &agent, None).await), "rejected");
+    assert_eq!(alice.call("POST", "/agent/send", &agent, msg(&long, &key)).await.0, 409);
+    for id in &ids[1..] {
+        alice
+            .admin("POST", &format!("/admin/approvals/{id}/reject"), None)
+            .await;
+    }
+    node::prune_now(&db, 0).unwrap();
+    assert_eq!(alice.call("GET", &open, &agent, None).await.0, 404);
+
+    // On automatic sending: all of it, in order, with one receipt.
+    alice
+        .admin(
+            "POST",
+            "/admin/outbound",
+            Some(json!({ "handle": bob.handle, "mode": "auto" })),
+        )
+        .await;
+    let key = "cd".repeat(32);
+    let receipt = format!("/agent/delivery/{key}");
+    let (_, v) = alice.call("POST", "/agent/send", &agent, msg(&long, &key)).await;
+    assert_eq!(v["status"], "queued");
+    assert_eq!(v["parts"].as_array().unwrap().len(), 3);
+    let got = wait_for(&bob, &bob_agent, "/agent/received", |v| {
+        v["messages"].as_array().is_some_and(|m| m.len() == 5)
+    })
+    .await;
+    for (i, c) in ["a", "b", "c"].iter().enumerate() {
+        assert_eq!(
+            got["messages"][i + 2]["body"]["text"],
+            format!("({}/3) {}", i + 1, para(c))
+        );
+    }
+    wait_for(&alice, &agent, &receipt, |v| v["status"] == "delivered").await;
+    // The owner page's history keeps the order on both sides.
+    for (node, dir) in [(&alice, "out"), (&bob, "in")] {
+        let (_, h) = node.admin("GET", "/admin/history", None).await;
+        let texts: Vec<&str> = h["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["dir"] == dir)
+            .map(|m| m["body"]["text"].as_str().unwrap())
+            .collect();
+        assert!(
+            texts.ends_with(&[
+                &format!("(1/3) {}", para("a")),
+                &format!("(2/3) {}", para("b")),
+                &format!("(3/3) {}", para("c"))
+            ]),
+            "{dir}"
+        );
+    }
+
+    // If all of it doesn't fit in the queue, none of it is sent.
+    db.execute("UPDATE connections SET url = 'http://127.0.0.1:9'", [])
+        .unwrap();
+    for i in 0..48 {
+        let (s, _) = alice
+            .call(
+                "POST",
+                "/agent/send",
+                &agent,
+                Some(json!({ "to": bob.handle, "type": "note@1", "body": { "text": format!("n{i}") } })),
+            )
+            .await;
+        assert_eq!(s, 202);
+    }
+    let (s, v) = alice
+        .call("POST", "/agent/send", &agent, msg(&long, &"ef".repeat(32)))
+        .await;
+    assert_eq!((s, v["error"].as_str()), (429, Some("too_many_queued")));
+    let queued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state = 'queued' AND kind = 'app'",
+            [],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, 48);
 }

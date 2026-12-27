@@ -2,7 +2,7 @@
 //! acknowledge delivered messages. Shared by the HTTP API (below) and the MCP server.
 
 use super::{Shared, audit, auth};
-use crate::envelope::{Envelope, TYPES};
+use crate::envelope::{Envelope, TYPES, split_note};
 use crate::util::{Error, LockExt, now};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -45,8 +45,35 @@ pub fn contacts(n: &Shared) -> Result<Value, Error> {
     Ok(json!({ "contacts": rows, "message_types": TYPES, "type_guide": guide, "purpose": crate::content::PURPOSE }))
 }
 
+/// Bind a pre-dispatch reference to the authenticated token. A lost response
+/// can be looked up without storing the reference or exposing other sends.
+/// Keep the same 96-bit identifier format for approvals and clients.
+pub(super) fn receipt_id(h: &HeaderMap, key: Option<&str>) -> Result<String, Error> {
+    use hmac::{KeyInit, Mac};
+    let Some(key) = key else {
+        return Ok(crate::util::new_id(12));
+    };
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        return Err(Error::bad("invalid_receipt_key"));
+    }
+    let token = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or(Error::new(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let mut mac =
+        <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(token.as_bytes()).expect("hmac accepts any key");
+    mac.update(b"messagentic/receipt/v1/");
+    mac.update(key.as_bytes());
+    Ok(hex::encode(&mac.finalize().into_bytes()[..12]))
+}
+
 /// Ask to send a message. For most contacts it waits for the owner's approval; for contacts
 /// the owner set to automatic, it's queued for delivery right away.
+///
+/// A note over the limit becomes several (`envelope::split_note`), stored together or not at
+/// all. The first has the returned id, the others `<id>-2`, `<id>-3`… Each waits for its own
+/// approval, so the owner still approves exactly what they were shown.
 pub fn request_send(
     n: &Shared,
     agent: &str,
@@ -54,87 +81,118 @@ pub fn request_send(
     kind: &str,
     body: Value,
     ttl: Option<i64>,
+    id: String,
 ) -> Result<Value, Error> {
     if !TYPES.contains(&kind) {
         return Err(Error::bad("unknown_type"));
     }
-    let row: Option<(Vec<u8>, String, String, String, String)> =
-        n.db.locked()
-            .query_row(
-                "SELECT group_id, handle, identity, outbound, url FROM connections WHERE handle = ?1",
-                [to],
-                |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)),
-            )
-            .optional()?;
+    // A policy change or disconnect cannot slip between lookup and enqueue.
+    let mut db = n.db.locked();
+    let tx = db.transaction()?;
+    let row: Option<(Vec<u8>, String, String, String, String)> = tx
+        .query_row(
+            "SELECT group_id, handle, identity, outbound, url FROM connections WHERE handle = ?1",
+            [to],
+            |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)),
+        )
+        .optional()?;
     let Some((gid, handle, ident, outbound, url)) = row else {
         return Err(Error::not_found("not_connected"));
     };
-    let env = Envelope::new(&n.identity_did, &ident, kind, body, now(), ttl.unwrap_or(DEFAULT_TTL))?;
-    // An answer must name a question this contact asked us that's still open; a question
-    // is remembered so the contact can answer it once.
-    if kind == "reply@1" {
-        super::questions::check_answer(&n.db.locked(), "in", &gid, &env.body, now(), false)?;
+    let sent = now();
+    let ttl = ttl.unwrap_or(DEFAULT_TTL);
+    let mut parts = Vec::new();
+    for (i, body) in split_note(kind, body)?.into_iter().enumerate() {
+        let part_id = if i == 0 { id.clone() } else { format!("{id}-{}", i + 1) };
+        parts.push((part_id, Envelope::new(&n.identity_did, &ident, kind, body, sent, ttl)?));
     }
-    let id = crate::util::new_id(12);
-    let env_json = serde_json::to_string(&env).map_err(Error::internal)?;
+    let count = parts.len() as i64;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1 OR id LIKE ?1||'-%')",
+        [&id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Error::new(StatusCode::CONFLICT, "receipt_exists"));
+    }
+    for (_, env) in &mut parts {
+        env.expires = super::questions::prepare(&tx, &gid, env, outbound == "auto")?;
+    }
     if outbound == "auto" {
         // Sent without asking: still validated, still one record per message, so the owner
         // can see what went out. Nobody reviews these, so bound what can pile up for one
         // contact; counted under the same lock as the insert, so concurrent sends can't
         // both slip under the limit.
-        let mut db = n.db.locked();
-        let tx = db.transaction()?;
         let queued: i64 = tx.query_row(
             "SELECT COUNT(*) FROM outbox WHERE group_id = ?1 AND kind = 'app' AND state = 'queued'",
             [&gid],
             |x| x.get(0),
         )?;
-        if queued >= MAX_QUEUED_PER_CONTACT {
+        if queued + count > MAX_QUEUED_PER_CONTACT {
             return Err(Error::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_queued"));
         }
-        tx.execute(
-            "INSERT INTO approvals (id, group_id, handle, envelope, requested_by, created, state) VALUES (?1,?2,?3,?4,?5,?6,'auto')",
-            params![id, gid, handle, env_json, agent, now()],
-        )?;
-        if kind == "request@1" {
-            super::questions::record(&tx, &env.id, "out", &gid, &env.body, now())?;
+        for (part_id, env) in &parts {
+            let env_json = serde_json::to_string(env).map_err(Error::internal)?;
+            tx.execute(
+                "INSERT INTO approvals (id, group_id, handle, envelope, requested_by, created, state) VALUES (?1,?2,?3,?4,?5,?6,'auto')",
+                params![part_id, gid, handle, env_json, agent, sent],
+            )?;
+            super::enqueue(&tx, &gid, &url, super::Outgoing::App(&env_json), env.expires)?;
         }
-        super::enqueue(&tx, &gid, &url, super::Outgoing::App(&env_json), env.expires)?;
         tx.commit()?;
         audit(
             &db,
             "sent_automatically",
-            &format!("{} → {} by {}", env.kind, handle, agent),
+            &format!("{kind} → {handle} by {agent}{}", in_parts(count)),
         );
-        return Ok(json!({ "status": "queued", "id": id, "envelope": env }));
+        return Ok(answer("queued", "id", &parts));
     }
     // Counted under the same lock as the insert, so concurrent requests can't both slip
     // under the limit.
-    let db = n.db.locked();
-    let pending: i64 = db.query_row(
+    let pending: i64 = tx.query_row(
         "SELECT COUNT(*) FROM approvals WHERE requested_by = ?1 AND state = 'pending'",
         [agent],
         |x| x.get(0),
     )?;
-    if pending >= MAX_PENDING_PER_AGENT {
+    if pending + count > MAX_PENDING_PER_AGENT {
         return Err(Error::new(
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "too_many_pending",
         ));
     }
-    db.execute(
-        "INSERT INTO approvals (id, group_id, handle, envelope, requested_by, created) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![id, gid, handle, env_json, agent, now()],
-    )?;
-    if kind == "request@1" {
-        super::questions::record(&db, &env.id, "out", &gid, &env.body, now())?;
+    for (part_id, env) in &parts {
+        let env_json = serde_json::to_string(env).map_err(Error::internal)?;
+        tx.execute(
+            "INSERT INTO approvals (id, group_id, handle, envelope, requested_by, created) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![part_id, gid, handle, env_json, agent, sent],
+        )?;
     }
+    tx.commit()?;
     audit(
         &db,
         "send_requested",
-        &format!("{} → {} by {}", env.kind, handle, agent),
+        &format!("{kind} → {handle} by {agent}{}", in_parts(count)),
     );
-    Ok(json!({ "status": "awaiting_approval", "approval": id, "envelope": env }))
+    Ok(answer("awaiting_approval", "approval", &parts))
+}
+
+fn in_parts(count: i64) -> String {
+    if count > 1 {
+        format!(" in {count} parts")
+    } else {
+        String::new()
+    }
+}
+
+/// The first message at the top level, as for any send, and every one in `parts` if it was split.
+fn answer(status: &str, id_key: &str, parts: &[(String, Envelope)]) -> Value {
+    let mut v = json!({ "status": status, id_key: parts[0].0, "envelope": parts[0].1 });
+    if parts.len() > 1 {
+        v["parts"] = parts
+            .iter()
+            .map(|(id, env)| json!({ id_key: id, "envelope": env }))
+            .collect();
+    }
+    v
 }
 
 /// Unacknowledged delivered messages, each labeled untrusted.
@@ -220,6 +278,7 @@ pub(super) struct SendReq {
     body: Value,
     #[serde(default)]
     ttl: Option<i64>,
+    receipt_key: Option<String>,
 }
 
 pub(super) async fn send_http(
@@ -228,8 +287,43 @@ pub(super) async fn send_http(
     Json(r): Json<SendReq>,
 ) -> Result<(StatusCode, Json<Value>), Error> {
     let who = auth(&n, &h, "agent")?;
-    let v = request_send(&n, &who, &r.to, &r.kind, r.body, r.ttl)?;
+    let id = receipt_id(&h, r.receipt_key.as_deref())?;
+    let v = request_send(&n, &who, &r.to, &r.kind, r.body, r.ttl, id)?;
     Ok((StatusCode::ACCEPTED, Json(v)))
+}
+
+/// A private receipt, scoped to the original agent token and exact reference.
+/// Never return the contact, content, timestamps or other rows from /admin/history.
+pub(super) async fn delivery_http(
+    State(n): State<Shared>,
+    h: HeaderMap,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, Error> {
+    let who = auth(&n, &h, "agent")?;
+    let id = receipt_id(&h, Some(&key))?;
+    let db = n.db.locked();
+    // The id is hex, so it is safe in a pattern. A split note has one row per part.
+    let mut st = db.prepare(
+        "SELECT state,delivery,delivered_at FROM approvals WHERE (id=?1 OR id LIKE ?1||'-%') AND requested_by=?2",
+    )?;
+    let parts: Vec<&str> = st
+        .query_map(params![id, who], |r| {
+            let (state, delivery, at): (String, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(match (state.as_str(), delivery.as_str()) {
+                ("approved" | "auto", "delivered") if at > 0 => "delivered",
+                ("rejected", "") => "rejected",
+                ("expired" | "cancelled", _) | (_, "expired" | "failed") => "failed",
+                ("pending" | "approved" | "auto", "") => "pending",
+                _ => "unknown",
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    // Delivered only when every part is; otherwise the worst news first.
+    let status = ["failed", "rejected", "unknown", "pending", "delivered"]
+        .into_iter()
+        .find(|s| parts.contains(s))
+        .ok_or(Error::not_found("unknown_receipt"))?;
+    Ok(Json(json!({"receipt_key":key,"status":status})))
 }
 
 pub(super) async fn received_http(State(n): State<Shared>, h: HeaderMap) -> Result<Json<Value>, Error> {

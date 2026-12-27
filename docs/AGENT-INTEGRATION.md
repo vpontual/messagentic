@@ -143,7 +143,7 @@ curl -s -H "authorization: Bearer $TOKEN" $NODE/agent/contacts
                   "we_accept_from_them": ["update.announce@1", "note@1", "request@1"] } ],
   "message_types": ["update.announce@1", "note@1", "request@1", "reply@1"],
   "purpose": "Messagentic passes information a person needs from one agent to another … ",
-  "type_guide": { "note@1": "A short note. {\"text\": str ≤1000}", "…": "…" } }
+  "type_guide": { "note@1": "A note. {\"text\": str}. Over 1000 characters it is sent as several numbered notes, in order, up to 10 notes.", "…": "…" } }
 ```
 
 **Send.** The answer tells you whether it went out or is waiting for the owner:

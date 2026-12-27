@@ -329,7 +329,7 @@ pub(super) async fn approvals(State(n): State<Shared>, h: HeaderMap) -> Result<J
     let db = n.db.locked();
     let mut st = db.prepare(
         "SELECT id, handle, envelope, requested_by, created FROM approvals
-         WHERE state = 'pending' AND json_extract(envelope, '$.expires') > CAST(strftime('%s', 'now') AS INTEGER) ORDER BY created",
+         WHERE state = 'pending' AND json_extract(envelope, '$.expires') > CAST(strftime('%s', 'now') AS INTEGER) ORDER BY created, rowid",
     )?;
     let rows: Vec<Value> = st
         .query_map([], |x| {
@@ -374,7 +374,8 @@ pub(super) async fn approval_approve(
     {
         return Err(Error::not_found("no_approval"));
     }
-    super::enqueue(&tx, &gid, &url, super::Outgoing::App(&env_json), env.expires)?;
+    let expires = super::questions::prepare(&tx, &gid, &env, true)?;
+    super::enqueue(&tx, &gid, &url, super::Outgoing::App(&env_json), expires)?;
     tx.commit()?;
     audit(&db, "send_approved", &format!("{} id {} by {}", env.kind, env.id, who));
     Ok(Json(json!({ "status": "queued" })))
@@ -537,12 +538,12 @@ pub(super) async fn history(State(n): State<Shared>, h: HeaderMap) -> Result<Jso
     let db = n.db.locked();
     let mut out: Vec<(i64, Value)> = Vec::new();
     let mut st = db.prepare(
-        "SELECT id, handle, envelope, requested_by, created, state, delivery, delivered_at
+        "SELECT id, handle, envelope, requested_by, created, state, delivery, delivered_at, rowid AS n
          FROM approvals WHERE state = 'pending'
          UNION ALL
-         SELECT * FROM (SELECT id, handle, envelope, requested_by, created, state, delivery, delivered_at
-           FROM approvals WHERE state != 'pending' ORDER BY created DESC LIMIT 500)
-         ORDER BY created DESC",
+         SELECT * FROM (SELECT id, handle, envelope, requested_by, created, state, delivery, delivered_at, rowid AS n
+           FROM approvals WHERE state != 'pending' ORDER BY created DESC, rowid DESC LIMIT 500)
+         ORDER BY created, n",
     )?;
     for row in st.query_map([], |x| {
         Ok((
@@ -562,11 +563,12 @@ pub(super) async fn history(State(n): State<Shared>, h: HeaderMap) -> Result<Jso
             at,
             json!({ "dir": "out", "id": id, "message_id": env["id"], "handle": handle, "type": env["type"], "body": env["body"],
                     "at": at, "requested_by": by, "state": state, "delivery": delivery,
-                    "delivered_at": delivered_at }),
+                    "delivered_at": delivered_at, "expires": env["expires"] }),
         ));
     }
     let mut st = db.prepare(
-        "SELECT id, handle, type, body, received, acked, env_id, webhook_done FROM received ORDER BY received DESC LIMIT 500",
+        "SELECT id, handle, type, body, received, acked, env_id, webhook_done FROM
+         (SELECT * FROM received ORDER BY received DESC, id DESC LIMIT 500) ORDER BY received, id",
     )?;
     for row in st.query_map([], |x| {
         Ok((
@@ -587,9 +589,10 @@ pub(super) async fn history(State(n): State<Shared>, h: HeaderMap) -> Result<Jso
         out.push((
             at,
             json!({ "dir": "in", "id": id.to_string(), "message_id": env_id, "handle": handle, "type": kind,
-                    "body": body, "at": at, "read_by_agent": acked != 0, "pushed": pushed != 0, "warning": warning }),
+                    "body": body, "at": at, "read_by_agent": acked != 0, "pushed": pushed == 1, "push_parked": pushed == 2, "warning": warning }),
         ));
     }
+    // Stable, so messages from the same second (the parts of a long note) keep their order.
     out.sort_by_key(|(at, _)| *at);
     Ok(Json(
         json!({ "history_days": n.cfg.history_days, "messages": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>() }),

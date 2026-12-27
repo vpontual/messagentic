@@ -20,7 +20,7 @@ Read these before running anything.
    - These are run by the *person*, in their own terminal, because their output is a credential or a one-time key: the **recovery key** (step 4), the **owner-page sign-in link** (step 5), and **invite links** (step 7). Give them the exact command, wait, and check the result with a command that prints no secret. Never run these yourself.
    - The **Cloudflare tunnel token**, **webhook secret** and **agent tokens** are written straight into files in the person's home directory (mode 600, outside the repository) and into `.env` with `deploy/env-set.sh`, which reads the value from standard input. You refer to files, not values. Never print them, put them on a command line, or store them in notes or memory.
 4. **One checkpoint per step.** Each step ends with a command and the output that means it worked. If it doesn't match, stop and tell the person what you saw. Do not improvise around a failed check.
-5. **Keep the private API private.** Port 8081 (owner page, MCP, API) speaks plain HTTP: publish it only on this machine or a LAN address the person chose, never on the internet and never behind a reverse proxy. Only the public port (8080) goes through the tunnel.
+5. **Keep the private API private.** Port 8081 (owner page, MCP, API) speaks plain HTTP: publish it only on this machine or a LAN address the person chose, never on the internet and never behind a reverse proxy, unless the person asks for their own LAN-only one (SETUP.md step 5, trusted proxy). Only the public port (8080) goes through the tunnel.
 6. **Customisations stay generic and stay out of the node.** If the person's agent needs something special, write it in *their* agent or in a separate repository of theirs, not in this one.
 
 ---
@@ -201,5 +201,5 @@ Give the person a short summary:
 - [ ] **Asked the step 6 question** and recorded the answer and which agent. Did not connect myself unless they chose me.
 - [ ] Explained that an always-on agent is recommended, and what B costs.
 - [ ] No secret appears in the transcript; token and secret files are mode 600.
-- [ ] Port 8081 is not on the internet and not behind a proxy.
+- [ ] Port 8081 is not on the internet and not behind a proxy (other than a trusted one the person asked for).
 - [ ] Gave the handover summary.

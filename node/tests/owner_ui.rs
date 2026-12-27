@@ -8,6 +8,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[tokio::test]
+async fn the_bare_private_address_opens_the_page_and_the_public_one_does_not() {
+    let n = spawn("solo").await;
+    let c = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for path in ["/", "/ui/"] {
+        let r = c.get(format!("{}{path}", n.private)).send().await.unwrap();
+        assert_eq!(
+            (r.status().as_u16(), &r.headers()["location"]),
+            (307, &"/ui".parse().unwrap())
+        );
+    }
+    let public = n.handle.split_once('@').unwrap().1;
+    for path in ["/", "/ui"] {
+        let r = c.get(format!("http://{public}{path}")).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "{path} on the public address");
+    }
+}
+
+#[tokio::test]
 async fn page_is_served_with_strict_headers() {
     let n = spawn("solo").await;
     let r = reqwest::get(format!("{}/ui", n.private)).await.unwrap();

@@ -403,8 +403,6 @@ struct Pinned {
     group_id: Vec<u8>,
     identity: String,
     recovery: String,
-    inbound: String,
-    quota: i64,
 }
 
 /// Contact side: a contact says it moved to a new identity. Accept only if the chain verifies
@@ -420,15 +418,13 @@ pub(super) async fn receive(
     let pinned =
         n.db.locked()
             .query_row(
-                "SELECT group_id, identity, recovery, inbound, quota_per_day FROM connections WHERE handle = ?1",
+                "SELECT group_id, identity, recovery FROM connections WHERE handle = ?1",
                 [&r.handle],
                 |x| {
                     Ok(Pinned {
                         group_id: x.get(0)?,
                         identity: x.get(1)?,
                         recovery: x.get(2)?,
-                        inbound: x.get(3)?,
-                        quota: x.get(4)?,
                     })
                 },
             )
@@ -479,7 +475,22 @@ pub(super) async fn receive(
     {
         let mut db = n.db.locked();
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM connections WHERE group_id = ?1", [&pinned.group_id])?;
+        // A disconnect or another rotation during the network exchange
+        // wins. Keep the latest receive policy; sending defaults to approval.
+        let policy: Option<(String, i64)> = tx
+            .query_row(
+                "DELETE FROM connections WHERE group_id=?1 AND identity=?2 AND recovery=?3
+             RETURNING inbound,quota_per_day",
+                params![pinned.group_id, pinned.identity, pinned.recovery],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((inbound, quota)) = policy else {
+            drop(tx);
+            drop(db);
+            let _ = n.mls.locked().delete_group(&gid);
+            return Err(Error::not_found("not_connected"));
+        };
         tx.execute("DELETE FROM outbox WHERE group_id = ?1", [&pinned.group_id])?;
         tx.execute(
             "UPDATE approvals SET state = 'cancelled' WHERE group_id = ?1 AND state = 'pending'",
@@ -493,7 +504,7 @@ pub(super) async fn receive(
         tx.execute(
             "INSERT INTO connections (group_id, handle, identity, url, node_key, safety, created, recovery, inbound, quota_per_day, checked)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?7)",
-            params![gid, peer.handle, peer.identity, peer.url, peer.node_key, safety, now(), next_commitment, pinned.inbound, pinned.quota],
+            params![gid, peer.handle, peer.identity, peer.url, peer.node_key, safety, now(), next_commitment, inbound, quota],
         )?;
         tx.commit()?;
         audit(

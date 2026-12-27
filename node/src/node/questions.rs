@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 /// When a question stops accepting answers: its `reply_by`, or a default, capped.
-fn deadline(body: &Value, now: i64) -> Result<i64, Error> {
+pub(super) fn deadline(body: &Value, now: i64) -> Result<i64, Error> {
     match body.get("reply_by").and_then(Value::as_i64) {
         None => Ok(now + DEFAULT_REPLY_WINDOW),
         Some(t) if t > now && t <= now + MAX_REPLY_WINDOW => Ok(t),
@@ -20,13 +20,9 @@ fn deadline(body: &Value, now: i64) -> Result<i64, Error> {
 
 /// Remember a question we're sending (`dir = "out"`) or received (`"in"`).
 pub fn record(db: &Connection, env_id: &str, dir: &str, gid: &[u8], body: &Value, now: i64) -> Result<(), Error> {
-    // A received question with a past or far deadline is clamped, not refused: the sender's
-    // clock may differ, and the window only limits how long we accept an answer.
-    let expires = match deadline(body, now) {
-        Ok(t) => t,
-        Err(_) if dir == "in" => now + DEFAULT_REPLY_WINDOW.min(MAX_REPLY_WINDOW),
-        Err(e) => return Err(e),
-    };
+    // Anchor both copies to the sender's timestamp. A delayed request
+    // must not reopen an expired question at the receiving node.
+    let expires = deadline(body, now)?;
     db.execute(
         "INSERT OR IGNORE INTO questions (env_id, dir, group_id, text, options, expires) VALUES (?1,?2,?3,?4,?5,?6)",
         params![
@@ -64,7 +60,7 @@ pub fn check_answer(
     let Some((text, options, expires, answered)) = q else {
         return Err(Error::forbidden("no_such_question"));
     };
-    if expires < now {
+    if expires <= now {
         return Err(Error::forbidden("question_closed"));
     }
     if answered != 0 {
@@ -86,6 +82,50 @@ pub fn check_answer(
         return Err(Error::forbidden("already_answered"));
     }
     Ok(json!({ "message_id": id, "text": text, "options": options }))
+}
+
+/// Check the exact outgoing envelope while holding the transaction that
+/// creates its approval or queues it. Only queueing consumes an answer.
+pub(super) fn prepare(db: &Connection, gid: &[u8], env: &crate::envelope::Envelope, queue: bool) -> Result<i64, Error> {
+    let t = crate::util::now();
+    let mut expires = env.expires;
+    match env.kind.as_str() {
+        "request@1" => {
+            expires = expires.min(deadline(&env.body, env.sent)?);
+            if queue {
+                record(db, &env.id, "out", gid, &env.body, env.sent)?;
+            }
+        }
+        "reply@1" => {
+            check_answer(db, "in", gid, &env.body, t, queue)?;
+            let id = env.body["in_reply_to"].as_str().unwrap_or_default();
+            let until: i64 = db.query_row(
+                "SELECT expires FROM questions WHERE group_id=?1 AND dir='in' AND env_id=?2",
+                params![gid, id],
+                |r| r.get(0),
+            )?;
+            expires = expires.min(until);
+            // Also cover already queued answers from before local claims
+            // and pending copies competing for a single owner's decision.
+            let existing: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM approvals WHERE group_id=?1
+                 AND (state IN ('approved','auto') OR (state='pending' AND json_extract(envelope,'$.expires')>?2))
+                 AND json_extract(envelope,'$.type')='reply@1'
+                 AND json_extract(envelope,'$.body.in_reply_to')=?3
+                 AND json_extract(envelope,'$.id')!=?4)",
+                params![gid, t, id, env.id],
+                |r| r.get(0),
+            )?;
+            if existing {
+                return Err(Error::forbidden("reply_pending"));
+            }
+        }
+        _ => {}
+    }
+    if expires <= t {
+        return Err(Error::bad("expired"));
+    }
+    Ok(expires)
 }
 
 /// How an agent answers a question it received: shown next to each `request@1`. `send` is

@@ -301,7 +301,6 @@ struct DeliverReq {
 struct Contact {
     handle: String,
     identity: String,
-    inbound: String,
     quota: i64,
     node_key: Vec<u8>,
 }
@@ -324,7 +323,6 @@ async fn deliver(State(n): State<Shared>, Json(r): Json<DeliverReq>) -> Result<(
                     Ok(Contact {
                         handle: x.get(0)?,
                         identity: x.get(1)?,
-                        inbound: x.get(2)?,
                         quota: x.get(3)?,
                         node_key: x.get(4)?,
                     })
@@ -360,17 +358,6 @@ async fn deliver(State(n): State<Shared>, Json(r): Json<DeliverReq>) -> Result<(
         if failures >= contact.quota * FAILURES_PER_QUOTA {
             super::audit_refusal(&db, &contact.handle, "rate_limited (too many failed attempts today)");
             return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
-        }
-        let delivered: i64 = db.query_row(
-            // Counted from their own records (kept a day), not from `received`, which the
-            // owner's history setting may clear sooner.
-            "SELECT COUNT(*) FROM attempts WHERE group_id = ?1 AND ts > ?2 AND kind = 'delivered'",
-            params![gid, day_ago],
-            |x| x.get(0),
-        )?;
-        if delivered >= contact.quota {
-            super::audit_refusal(&db, &contact.handle, "quota_exceeded (daily message limit reached)");
-            return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"));
         }
     }
     // 3–4. An MLS message from the contact: application data, or a key update (§12).
@@ -421,8 +408,11 @@ async fn deliver(State(n): State<Shared>, Json(r): Json<DeliverReq>) -> Result<(
         Ok(status) => Ok((StatusCode::ACCEPTED, Json(json!({ "status": status })))),
         Err(e) if e.status.is_client_error() => {
             // A definite rejection: remember it so a resend gets the same answer.
-            record_failure(&n, &gid)?;
-            super::audit_refusal(&n.db.locked(), &contact.handle, &format!("refused ({})", e.code));
+            // A quota refusal consumes the MLS key too, but isn't a bad message.
+            if e.status != StatusCode::TOO_MANY_REQUESTS {
+                record_failure(&n, &gid)?;
+                super::audit_refusal(&n.db.locked(), &contact.handle, &format!("refused ({})", e.code));
+            }
             n.db.locked().execute(
                 "INSERT OR IGNORE INTO processed (group_id, digest, status, body, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
@@ -466,29 +456,45 @@ fn accept_plaintext(
     }
     let env: Envelope = serde_json::from_slice(plaintext).map_err(|_| Error::bad("bad_envelope"))?;
     env.check_received(&c.identity, &n.identity_did, now())?;
-    // An answer is accepted only to a question we asked this contact (whatever its type
-    // policy); everything else must be a type we accept from them.
-    let allowed: Vec<String> = serde_json::from_str(&c.inbound).unwrap_or_default();
-    if env.kind != "reply@1" && !allowed.contains(&env.kind) {
-        audit(
-            &n.db.locked(),
-            "policy_rejected",
-            &format!("{} sent {}", c.handle, env.kind),
-        );
-        return Err(Error::forbidden("type_not_allowed"));
-    }
     let mut db = n.db.locked();
     let tx = db.transaction()?;
+    // Re-read consent under the insert lock after MLS processing. A
+    // disconnect wins over a stale connection snapshot.
+    let (inbound, quota): (String, i64) = tx
+        .query_row(
+            "SELECT inbound,quota_per_day FROM connections WHERE group_id=?1 AND identity=?2",
+            params![gid, c.identity],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::forbidden("not_connected"))?;
     let fresh = tx.execute(
         "INSERT OR IGNORE INTO seen (group_id, msg_id, expires) VALUES (?1, ?2, ?3)",
         params![gid, env.id, env.expires + crate::envelope::SKEW],
     )? == 1;
     let status = if fresh { "delivered" } else { "duplicate" };
     if fresh {
+        // Re-encryption on a retry changes the ciphertext. A duplicate
+        // still gets its receipt, even at the daily limit.
+        let allowed: Vec<String> = serde_json::from_str(&inbound).unwrap_or_default();
+        if env.kind != "reply@1" && !allowed.contains(&env.kind) {
+            return Err(Error::forbidden("type_not_allowed"));
+        }
+        let delivered: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM attempts WHERE group_id=?1 AND ts>?2 AND kind='delivered'",
+            params![gid, now() - 86400],
+            |r| r.get(0),
+        )?;
+        if delivered >= quota {
+            return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"));
+        }
         let context = match env.kind.as_str() {
             "reply@1" => super::questions::check_answer(&tx, "out", gid, &env.body, now(), true)?.to_string(),
             "request@1" => {
-                super::questions::record(&tx, &env.id, "in", gid, &env.body, now())?;
+                if super::questions::deadline(&env.body, env.sent)? <= now() {
+                    return Err(Error::forbidden("question_closed"));
+                }
+                super::questions::record(&tx, &env.id, "in", gid, &env.body, env.sent)?;
                 String::new()
             }
             _ => String::new(),

@@ -3,9 +3,20 @@
 All notable changes are listed here. The protocol is a draft: until 1.0, any release may
 change the wire format, and nodes must run the same version.
 
-## [Unreleased] — draft 0.1
+## [0.2.0] — 2026-12-27
 
-First public draft of the protocol and the reference node.
+The protocol is still draft 0.1, and this version talks to 0.1.0 nodes. It includes everything since the first public draft.
+
+### Long notes
+- A `note@1` over 1,000 characters is sent as several numbered notes ("(1/3) …"), in order, up to 10, cut at a paragraph, line, sentence or word. They are queued together or not at all, the content checks run on the whole text before it is cut, and one receipt covers all of them. For contacts that need approval, each part is approved separately and goes out in the order you approve them. The wire format is unchanged, so contacts don't need to update.
+- Other text over its limit is refused with `text_too_long`, not the misleading `hidden_or_unnormalized_text`.
+- The approvals list and the message history keep the order of messages from the same second.
+
+### Owner page
+- The private address without a path opens the owner page: `/` and `/ui/` redirect to `/ui`. The public address is unchanged.
+
+### Trusted reverse proxy (off by default)
+- `MESSAGENTIC_TRUSTED_PROXY` (one IP address) and `MESSAGENTIC_TRUSTED_PROXY_HOST` let one HTTPS reverse proxy on your own network serve the owner page. The node checks the connection's real address, the host name, HTTPS and a single hop; every other request with proxy headers, Cloudflare's included, is refused as before. `off` removes it. `ui-link` then prints the HTTPS address. The MCP endpoint is not opened by it.
 
 ### Reliability (schema 13)
 - The node stops cleanly on SIGTERM (finishes requests in flight, then exits). The compose file now runs it with `init: true`, a 20 s grace period and a healthcheck; before, every stop or upgrade waited out Docker's timeout and killed it.
